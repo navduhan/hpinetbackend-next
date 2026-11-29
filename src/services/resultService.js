@@ -337,6 +337,21 @@ function inferCategoryFromRows(rows, fallback = "interolog") {
   return fallback;
 }
 
+const BASE_RESULT_FILTER = Object.freeze({
+  result: { $ne: "no results" }
+});
+
+function isMeaningfulInteractionRow(row) {
+  if (!row || typeof row !== "object") return false;
+  if (String(row.result || "").toLowerCase() === "no results") return false;
+  return Boolean(
+    row.Host_Protein ||
+      row.Pathogen_Protein ||
+      row.ProteinA ||
+      row.ProteinB
+  );
+}
+
 async function getResults({ resultId, category, page, size, q }) {
   const normalizedQ = normalizeQueryText(q);
   const cacheKey = JSON.stringify({
@@ -353,7 +368,7 @@ async function getResults({ resultId, category, page, size, q }) {
   }
 
   const model = getResultModel(resultId, category);
-  const query = withQuickSearch({}, normalizedQ, getResultSearchFields(category));
+  const query = withQuickSearch({ ...BASE_RESULT_FILTER }, normalizedQ, getResultSearchFields(category));
   const projection = getProjectionFields(category);
   const { pageSize, skip } = parsePaging(page, size, { defaultSize: 1000, maxSize: 10000 });
 
@@ -381,7 +396,7 @@ async function getResults({ resultId, category, page, size, q }) {
     summaryPromise
   ]);
 
-  const cleanedRows = rawResults.map(cleanInteractionRow);
+  const cleanedRows = rawResults.filter(isMeaningfulInteractionRow).map(cleanInteractionRow);
   const results = scoreRowsConfidence(cleanedRows, category);
   const response = {
     results,
@@ -427,14 +442,14 @@ async function getNetwork({ resultId, category, limit, offset, sort }) {
   const totalPromise =
     cachedTotal !== undefined
       ? Promise.resolve(cachedTotal)
-      : model.countDocuments({}).then((cnt) => {
+      : model.countDocuments(BASE_RESULT_FILTER).then((cnt) => {
           setResultSummaryCacheEntry(totalCacheKey, cnt);
           return cnt;
         });
 
   const [rawResults, total] = await Promise.all([
     model
-      .find({}, getProjectionFields(category || "interolog"))
+      .find(BASE_RESULT_FILTER, getProjectionFields(category || "interolog"))
       .sort(sortSpec)
       .skip(safeOffset)
       .limit(safeLimit)
@@ -443,7 +458,7 @@ async function getNetwork({ resultId, category, limit, offset, sort }) {
     totalPromise
   ]);
 
-  const cleanedRows = rawResults.map(cleanInteractionRow);
+  const cleanedRows = rawResults.filter(isMeaningfulInteractionRow).map(cleanInteractionRow);
   const resolvedCategory = inferCategoryFromRows(cleanedRows, category || "interolog");
   const results = scoreRowsConfidence(cleanedRows, resolvedCategory);
   const hostSet = new Set(results.map((row) => row.Host_Protein).filter(Boolean));
@@ -472,10 +487,10 @@ async function downloadResults({ resultId, category }) {
   const db = useDb("hpinet_results");
   const model = getOrCreateModel(db, resultId, wheatSchema);
   const rawResults = await model
-    .find({}, getProjectionFields(category || "interolog"))
+    .find(BASE_RESULT_FILTER, getProjectionFields(category || "interolog"))
     .lean()
     .exec();
-  const cleanedRows = rawResults.map(cleanInteractionRow);
+  const cleanedRows = rawResults.filter(isMeaningfulInteractionRow).map(cleanInteractionRow);
   const resolvedCategory = inferCategoryFromRows(cleanedRows, category || "interolog");
   const results = scoreRowsConfidence(cleanedRows, resolvedCategory);
   return { results };
