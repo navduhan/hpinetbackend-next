@@ -60,7 +60,17 @@ const DEFAULT_FASTA_MAP = Object.freeze({
   wsmv: "wsmv.fa",
   wymv: "wymv.fa",
   xoryzae: "Xanthomonas_oryzae_pv_oryzae_kacc_10331_gca_000007385.ASM738v1.pep.all.fa",
-  xvasicola: "Xanthomonas_vasicola_pv_vasculorum_gca_003116655.ASM311665v1.pep.all.fa"
+  xvasicola: "Xanthomonas_vasicola_pv_vasculorum_gca_003116655.ASM311665v1.pep.all.fa",
+  cpurpurea: "cpurpurea.fa",
+  eturcica: "eturcica.fa",
+  meleuinis: "meleuinis.fa",
+  pfarinosa: "pfarinosa.fa",
+  pgriesea: "pgriesea.fa",
+  ptriticirep: "ptriticirep.fa",
+  tcaries: "tcaries.fa",
+  tlaevis: "tlaevis.fa",
+  utritici: "utritici.fa",
+  ztritici: "ztritici.fa"
 });
 
 const VIRAL_SPECIES_KEYS = new Set([

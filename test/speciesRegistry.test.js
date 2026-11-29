@@ -38,10 +38,10 @@ test("normalizeSpeciesKey and buildSpeciesCandidates handle aliases and exclude 
   assert.deepEqual(buildSpeciesCandidates(""), []);
 });
 
-test("DEFAULT_FASTA_MAP matches data/phylo/fasta-map.json across all 50 species", () => {
+test("DEFAULT_FASTA_MAP matches data/phylo/fasta-map.json across all 60 species", () => {
   const jsonPath = path.resolve(__dirname, "..", "data", "phylo", "fasta-map.json");
   const diskMap = JSON.parse(fs.readFileSync(jsonPath, "utf8"));
-  assert.equal(Object.keys(diskMap).length, 50);
+  assert.equal(Object.keys(diskMap).length, 60);
   assert.deepEqual(diskMap, DEFAULT_FASTA_MAP);
 });
 
