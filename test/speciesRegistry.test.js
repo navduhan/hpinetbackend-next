@@ -240,3 +240,40 @@ test("all source and script JS files pass node --check syntax validation", () =>
     execFileSync(process.execPath, ["--check", file]);
   }
 });
+
+test("resultSchemas preserve sentinel exclusion and quick-search fields under Mongoose 8 casting", () => {
+  const { mongoose } = require("../src/db/mongoose");
+  const {
+    wheatSchema,
+    goppiSchema,
+    phyloSchema,
+    domainSchema,
+    consensusSchema
+  } = require("../src/models/resultSchemas");
+
+  const schemas = [
+    ["test_wheat_sentinel", wheatSchema],
+    ["test_go_sentinel", goppiSchema],
+    ["test_phylo_sentinel", phyloSchema],
+    ["test_domain_sentinel", domainSchema],
+    ["test_consensus_sentinel", consensusSchema]
+  ];
+
+  for (const [name, schema] of schemas) {
+    const def = schema.obj || schema.definition || {};
+    assert.equal(def.result, String, `${name} must declare result: String`);
+    assert.equal(def.Host_Protein, String, `${name} must declare Host_Protein: String`);
+    assert.equal(schema.options.strictQuery, false, `${name} must disable strictQuery`);
+
+    if (typeof mongoose.model === "function" && mongoose.models) {
+      const Model = mongoose.models[name] || mongoose.model(name, schema);
+      const casted = Model.countDocuments({
+        result: { $ne: "no results" },
+        Host_Protein: { $exists: true, $nin: [null, ""] }
+      }).getFilter();
+
+      assert.deepEqual(casted.result, { $ne: "no results" });
+      assert.deepEqual(casted.Host_Protein, { $exists: true, $nin: [null, ""] });
+    }
+  }
+});

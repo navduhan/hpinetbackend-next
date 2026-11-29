@@ -338,7 +338,8 @@ function inferCategoryFromRows(rows, fallback = "interolog") {
 }
 
 const BASE_RESULT_FILTER = Object.freeze({
-  result: { $ne: "no results" }
+  result: { $ne: "no results" },
+  Host_Protein: { $exists: true, $nin: [null, ""] }
 });
 
 function isMeaningfulInteractionRow(row) {
@@ -464,7 +465,7 @@ async function getNetwork({ resultId, category, limit, offset, sort }) {
   const hostSet = new Set(results.map((row) => row.Host_Protein).filter(Boolean));
   const pathogenSet = new Set(results.map((row) => row.Pathogen_Protein).filter(Boolean));
   const returned = results.length;
-  const hasMore = safeOffset + returned < total;
+  const hasMore = returned > 0 && safeOffset + returned < total;
   const response = {
     results,
     total,
