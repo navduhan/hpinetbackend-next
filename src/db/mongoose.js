@@ -1,7 +1,32 @@
-const mongoose = require("mongoose");
 const { MONGODB_URI } = require("../config/env");
 
-mongoose.set("strictQuery", true);
+let mongoose;
+try {
+  mongoose = require("mongoose");
+  mongoose.set("strictQuery", true);
+} catch (error) {
+  if (!error || error.code !== "MODULE_NOT_FOUND") {
+    throw error;
+  }
+  mongoose = {
+    connection: {
+      readyState: 0,
+      useDb() {
+        throw error;
+      }
+    },
+    Schema: class Schema {
+      constructor(definition, options) {
+        this.definition = definition;
+        this.options = options;
+      }
+    },
+    connect() {
+      throw error;
+    },
+    async disconnect() {}
+  };
+}
 
 function connectMongo() {
   return mongoose.connect(MONGODB_URI);

@@ -1,7 +1,18 @@
+const fs = require("node:fs");
 const path = require("node:path");
-const dotenv = require("dotenv");
 
-dotenv.config();
+try {
+  require("dotenv").config();
+} catch (error) {
+  if (error && error.code === "MODULE_NOT_FOUND") {
+    const envPath = path.resolve(process.cwd(), ".env");
+    if (typeof process.loadEnvFile === "function" && fs.existsSync(envPath)) {
+      process.loadEnvFile(envPath);
+    }
+  } else {
+    throw error;
+  }
+}
 
 function asBoolean(value, fallback) {
   if (value === undefined || value === null || value === "") {

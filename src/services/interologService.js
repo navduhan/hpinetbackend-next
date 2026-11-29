@@ -2,6 +2,21 @@ const env = require("../config/env");
 const { useDb } = require("../db/mongoose");
 const { HttpError } = require("../errors/HttpError");
 const { toGeneList } = require("../utils/genes");
+const { cleanGeneId, toGeneBase } = require("../utils/geneIds");
+const {
+  normalizeSpeciesKey,
+  resolveDomainCollectionName,
+  resolveInterologCollectionName
+} = require("../utils/speciesRegistry");
+const { resolveAliases } = require("./aliasService");
+
+const SMALL_CHUNK_SIZE = 1000;
+const LARGE_CHUNK_THRESHOLD = 8000;
+const LARGE_CHUNK_SIZE = 8000;
+const BLAST_GENE_CHUNK_SIZE = 5000;
+const PPI_QUERY_CONCURRENCY = 6;
+
+let lastResultTimestamp = 0;
 
 function assertSafeIdentifier(name, label) {
   const value = String(name || "").trim();
@@ -21,7 +36,7 @@ function parseDbList(value) {
     .filter(Boolean);
 }
 
-function chunk(values, size = 400) {
+function chunk(values, size) {
   const groups = [];
   for (let index = 0; index < values.length; index += size) {
     groups.push(values.slice(index, index + size));
@@ -29,16 +44,24 @@ function chunk(values, size = 400) {
   return groups;
 }
 
-function dedupeRows(rows) {
-  const seen = new Set();
-  return rows.filter((row) => {
-    const key = JSON.stringify(row);
-    if (seen.has(key)) {
-      return false;
+async function mapWithConcurrency(items, concurrency, worker) {
+  if (!Array.isArray(items) || items.length === 0) {
+    return [];
+  }
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  const results = new Array(items.length);
+  let cursor = 0;
+
+  async function runner() {
+    while (cursor < items.length) {
+      const idx = cursor;
+      cursor += 1;
+      results[idx] = await worker(items[idx], idx);
     }
-    seen.add(key);
-    return true;
-  });
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => runner()));
+  return results;
 }
 
 function appendRows(target, source) {
@@ -47,8 +70,42 @@ function appendRows(target, source) {
   }
 }
 
+function interologRowKey(row) {
+  return `${row.Host_Protein}\0${row.Pathogen_Protein}\0${row.ProteinA || ""}\0${row.ProteinB || ""}\0${row.intdb_x || ""}\0${row.Method || ""}\0${row.Type || ""}\0${row.Confidence ?? ""}\0${row.PMID || ""}`;
+}
+
+function dedupeInterologRows(rows) {
+  const seen = new Set();
+  const out = [];
+  for (const row of rows) {
+    const key = interologRowKey(row);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(row);
+  }
+  return out;
+}
+
+function ppiRowKey(row) {
+  return `${row.ProteinA || ""}\0${row.ProteinB || ""}\0${row.Method || ""}\0${row.Type || ""}\0${row.Confidence ?? ""}\0${row.PMID || ""}`;
+}
+
+function dedupePpiRows(rows) {
+  const seen = new Set();
+  const out = [];
+  for (const row of rows) {
+    const key = ppiRowKey(row);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(row);
+  }
+  return out;
+}
+
 function getCollectionName() {
-  return `hpinet${Date.now()}results`;
+  const now = Date.now();
+  lastResultTimestamp = now > lastResultTimestamp ? now : lastResultTimestamp + 1;
+  return `hpinet${lastResultTimestamp}results`;
 }
 
 async function persistResults(records) {
@@ -57,98 +114,145 @@ async function persistResults(records) {
   const collection = resultsDb.collection(collectionName);
   if (records.length > 0) {
     await collection.insertMany(records, { ordered: false });
+    if (records.length >= 500) {
+      await Promise.allSettled([
+        collection.createIndex(
+          { Confidence: -1 },
+          { background: true, name: "Confidence_-1" }
+        ),
+        collection.createIndex(
+          { Host_Protein: 1 },
+          { background: true, name: "Host_Protein_1" }
+        ),
+        collection.createIndex(
+          { Pathogen_Protein: 1 },
+          { background: true, name: "Pathogen_Protein_1" }
+        )
+      ]);
+    }
   } else {
     await collection.insertOne({ result: "no results" });
   }
   return collectionName;
 }
 
-function blastQuery({ table, ident, coverage, evalue, intdb, genes }) {
-  const safeTable = assertSafeIdentifier(table, "blast table");
-  const params = [Number(ident || 0), Number(evalue || 0), Number(coverage || 0), String(intdb)];
-  let sql = `SELECT qseqid, sseqid, intdb FROM ${safeTable} WHERE pident >= ? AND evalue <= ? AND qcovs >= ? AND intdb = ?`;
-
-  if (genes && genes.length > 0) {
-    sql += ` AND qseqid IN (${genes.map(() => "?").join(",")})`;
-    params.push(...genes);
-  }
-
-  return { sql, params };
-}
-
 async function fetchBlastRowsMongo(mongoDb, options) {
+  if (!options.table) {
+    return [];
+  }
   const safeTable = assertSafeIdentifier(options.table, "blast table");
-  const query = {
+  const baseQuery = {
     pident: { $gte: Number(options.ident || 0) },
     evalue: { $lte: Number(options.evalue || 0) },
     qcovs: { $gte: Number(options.coverage || 0) },
     intdb: String(options.intdb)
   };
-  if (options.genes && options.genes.length > 0) {
-    query.qseqid = { $in: options.genes };
+
+  const collection = mongoDb.collection(safeTable);
+  const projection = { _id: 0, qseqid: 1, sseqid: 1, intdb: 1 };
+
+  if (!options.genes || options.genes.length === 0) {
+    return collection.find(baseQuery, { projection }).toArray();
   }
-  return mongoDb
-    .collection(safeTable)
-    .find(query, { projection: { _id: 0, qseqid: 1, sseqid: 1, intdb: 1 } })
-    .toArray();
+
+  if (options.genes.length <= BLAST_GENE_CHUNK_SIZE) {
+    return collection
+      .find({ ...baseQuery, qseqid: { $in: options.genes } }, { projection })
+      .toArray();
+  }
+
+  const geneChunks = chunk(options.genes, BLAST_GENE_CHUNK_SIZE);
+  const batches = await mapWithConcurrency(geneChunks, 4, (geneChunk) =>
+    collection
+      .find({ ...baseQuery, qseqid: { $in: geneChunk } }, { projection })
+      .toArray()
+  );
+
+  const combined = [];
+  for (const batch of batches) {
+    appendRows(combined, batch);
+  }
+  return combined;
 }
 
-async function fetchPpiRowsMongo(mongoDb, ppiTableName, hostSseqList, pathogenSseqList) {
+async function fetchInteractionRowsMongo(
+  mongoDb,
+  ppiTableName,
+  hostSseqList,
+  pathogenSseqList
+) {
   const safeTable = assertSafeIdentifier(ppiTableName, "ppi table");
   if (hostSseqList.length === 0 || pathogenSseqList.length === 0) {
     return [];
   }
 
-  const hostChunks = chunk(hostSseqList, 300);
-  const pathogenChunks = chunk(pathogenSseqList, 300);
-  const rows = [];
-  const collection = mongoDb.collection(safeTable);
+  const uniqueHost = Array.from(new Set(hostSseqList)).sort();
+  const uniquePathogen = Array.from(new Set(pathogenSseqList)).sort();
 
-  for (const hostChunk of hostChunks) {
-    for (const pathogenChunk of pathogenChunks) {
-      const query = {
-        $or: [
-          {
-            ProteinA: { $in: hostChunk },
-            ProteinB: { $in: pathogenChunk }
-          },
-          {
-            ProteinA: { $in: pathogenChunk },
-            ProteinB: { $in: hostChunk }
-          }
-        ]
-      };
-      const chunkRows = await collection
-        .find(query, {
-          projection: {
-            _id: 0,
-            ProteinA: 1,
-            ProteinB: 1,
-            Method: 1,
-            Type: 1,
-            Confidence: 1,
-            PMID: 1
-          }
-        })
-        .toArray();
-      appendRows(rows, chunkRows);
+  const hostIsSmaller = uniqueHost.length <= uniquePathogen.length;
+  const hostChunks = hostIsSmaller
+    ? chunk(uniqueHost, SMALL_CHUNK_SIZE)
+    : uniqueHost.length > LARGE_CHUNK_THRESHOLD
+      ? chunk(uniqueHost, LARGE_CHUNK_SIZE)
+      : [uniqueHost];
+
+  const pathogenChunks = !hostIsSmaller
+    ? chunk(uniquePathogen, SMALL_CHUNK_SIZE)
+    : uniquePathogen.length > LARGE_CHUNK_THRESHOLD
+      ? chunk(uniquePathogen, LARGE_CHUNK_SIZE)
+      : [uniquePathogen];
+
+  const tasks = [];
+  for (const hChunk of hostChunks) {
+    for (const pChunk of pathogenChunks) {
+      tasks.push({ ProteinA: { $in: hChunk }, ProteinB: { $in: pChunk } });
+      tasks.push({ ProteinA: { $in: pChunk }, ProteinB: { $in: hChunk } });
     }
   }
 
-  return dedupeRows(rows);
+  const collection = mongoDb.collection(safeTable);
+  const projection = {
+    _id: 0,
+    ProteinA: 1,
+    ProteinB: 1,
+    Method: 1,
+    Type: 1,
+    Confidence: 1,
+    PMID: 1
+  };
+
+  const batchResults = await mapWithConcurrency(
+    tasks,
+    PPI_QUERY_CONCURRENCY,
+    (filter) => collection.find(filter).project(projection).toArray()
+  );
+
+  const rows = [];
+  for (const chunkRows of batchResults) {
+    appendRows(rows, chunkRows);
+  }
+  return dedupePpiRows(rows);
 }
 
-function buildSseqIndex(rows, field = "sseqid", value = "qseqid") {
-  const index = new Map();
+function buildSseqIndex(rows) {
+  const setsBySseq = new Map();
   for (const row of rows) {
-    const key = row[field];
-    const val = row[value];
-    if (!key || !val) {
+    const sseqid = row.sseqid;
+    const cleanQseq = cleanGeneId(row.qseqid);
+    if (!sseqid || !cleanQseq) {
       continue;
     }
-    const list = index.get(key) || [];
-    list.push(val);
-    index.set(key, list);
+    let set = setsBySseq.get(sseqid);
+    if (!set) {
+      set = new Set();
+      setsBySseq.set(sseqid, set);
+    }
+    set.add(cleanQseq);
+  }
+
+  const index = new Map();
+  for (const [sseqid, set] of setsBySseq.entries()) {
+    index.set(sseqid, Array.from(set));
   }
   return index;
 }
@@ -159,61 +263,170 @@ function buildInterologRowsForDb(interologDb, hostBlastRows, pathogenBlastRows, 
   const results = [];
 
   for (const ppi of ppiRows) {
-    const hostFromA = hostBySseq.get(ppi.ProteinA) || [];
-    const pathogenFromB = pathogenBySseq.get(ppi.ProteinB) || [];
-    for (const hostProtein of hostFromA) {
-      for (const pathogenProtein of pathogenFromB) {
-        results.push({
-          Host_Protein: hostProtein,
-          Pathogen_Protein: pathogenProtein,
-          ProteinA: ppi.ProteinA,
-          ProteinB: ppi.ProteinB,
-          intdb_x: interologDb,
-          Method: ppi.Method,
-          Type: ppi.Type,
-          Confidence: ppi.Confidence,
-          PMID: ppi.PMID
-        });
+    const hostFromA = hostBySseq.get(ppi.ProteinA);
+    const pathogenFromB = pathogenBySseq.get(ppi.ProteinB);
+    if (hostFromA && pathogenFromB) {
+      for (const hostProtein of hostFromA) {
+        for (const pathogenProtein of pathogenFromB) {
+          results.push({
+            Host_Protein: hostProtein,
+            Pathogen_Protein: pathogenProtein,
+            ProteinA: ppi.ProteinA,
+            ProteinB: ppi.ProteinB,
+            intdb_x: interologDb,
+            Method: ppi.Method,
+            Type: ppi.Type,
+            Confidence: ppi.Confidence,
+            PMID: ppi.PMID
+          });
+        }
       }
     }
 
-    const hostFromB = hostBySseq.get(ppi.ProteinB) || [];
-    const pathogenFromA = pathogenBySseq.get(ppi.ProteinA) || [];
-    for (const hostProtein of hostFromB) {
-      for (const pathogenProtein of pathogenFromA) {
-        results.push({
-          Host_Protein: hostProtein,
-          Pathogen_Protein: pathogenProtein,
-          ProteinA: ppi.ProteinA,
-          ProteinB: ppi.ProteinB,
-          intdb_x: interologDb,
-          Method: ppi.Method,
-          Type: ppi.Type,
-          Confidence: ppi.Confidence,
-          PMID: ppi.PMID
-        });
+    const hostFromB = hostBySseq.get(ppi.ProteinB);
+    const pathogenFromA = pathogenBySseq.get(ppi.ProteinA);
+    if (hostFromB && pathogenFromA) {
+      for (const hostProtein of hostFromB) {
+        for (const pathogenProtein of pathogenFromA) {
+          results.push({
+            Host_Protein: hostProtein,
+            Pathogen_Protein: pathogenProtein,
+            ProteinA: ppi.ProteinA,
+            ProteinB: ppi.ProteinB,
+            intdb_x: interologDb,
+            Method: ppi.Method,
+            Type: ppi.Type,
+            Confidence: ppi.Confidence,
+            PMID: ppi.PMID
+          });
+        }
       }
     }
   }
 
-  return dedupeRows(results);
+  return dedupeInterologRows(results);
 }
 
-async function fetchDomainRowsMongo(mongoDb, table, idType, genes, domdbList) {
-  const safeTable = assertSafeIdentifier(table, "domain table");
-  const safeDomdb = domdbList.map((item) => String(item).trim().toUpperCase()).filter(Boolean);
-
-  if (safeDomdb.length === 0) {
+async function buildInterologRecords({
+  mongoDb,
+  hostTable,
+  pathogenTable,
+  intdbList,
+  payload,
+  expandedHostGenes,
+  expandedPathogenGenes
+}) {
+  if (!hostTable || !pathogenTable) {
     return [];
   }
 
+  const perDbRows = await Promise.all(
+    intdbList.map(async (intdb) => {
+      const interologDb = assertSafeIdentifier(intdb, "interolog db");
+      const [hostBlastRows, pathogenBlastRows] = await Promise.all([
+        fetchBlastRowsMongo(mongoDb, {
+          table: hostTable,
+          ident: payload.hi,
+          coverage: payload.hc,
+          evalue: payload.he,
+          intdb: interologDb,
+          genes: expandedHostGenes
+        }),
+        fetchBlastRowsMongo(mongoDb, {
+          table: pathogenTable,
+          ident: payload.pi,
+          coverage: payload.pc,
+          evalue: payload.pe,
+          intdb: interologDb,
+          genes: expandedPathogenGenes
+        })
+      ]);
+
+      if (hostBlastRows.length === 0 || pathogenBlastRows.length === 0) {
+        return [];
+      }
+
+      const ppiTable = `${interologDb}s`;
+      const hostSseq = Array.from(
+        new Set(hostBlastRows.map((row) => row.sseqid).filter(Boolean))
+      );
+      const pathogenSseq = Array.from(
+        new Set(pathogenBlastRows.map((row) => row.sseqid).filter(Boolean))
+      );
+      const ppiRows = await fetchInteractionRowsMongo(
+        mongoDb,
+        ppiTable,
+        hostSseq,
+        pathogenSseq
+      );
+
+      if (ppiRows.length === 0) {
+        return [];
+      }
+
+      return buildInterologRowsForDb(
+        interologDb,
+        hostBlastRows,
+        pathogenBlastRows,
+        ppiRows
+      );
+    })
+  );
+
+  const combined = [];
+  for (const dbRows of perDbRows) {
+    appendRows(combined, dbRows);
+  }
+  return dedupeInterologRows(combined);
+}
+
+async function fetchDomainRowsForConsensus({
+  mongoDb,
+  hostSpecies,
+  pathogenSpecies,
+  idType,
+  genes,
+  domdbList
+}) {
+  const domdbVariants = Array.from(
+    new Set(
+      domdbList
+        .map((item) => String(item).trim())
+        .filter(Boolean)
+        .flatMap((item) => [item, item.toUpperCase(), item.toLowerCase()])
+    )
+  );
+
+  if (domdbVariants.length === 0) {
+    return [];
+  }
+
+  const domainTable = await resolveDomainCollectionName(
+    mongoDb,
+    `${hostSpecies}_${pathogenSpecies}`
+  );
+  const safeTable = assertSafeIdentifier(domainTable, "consensus domain table");
+
   const query = {
-    intdb: { $in: safeDomdb }
+    intdb: { $in: domdbVariants }
   };
-  if (genes.length > 0 && idType === "host") {
-    query.Host_Protein = { $in: genes };
-  } else if (genes.length > 0 && idType === "pathogen") {
-    query.Pathogen_Protein = { $in: genes };
+
+  if (genes.length > 0 && (idType === "host" || idType === "pathogen")) {
+    const targetSpecies = idType === "host" ? hostSpecies : pathogenSpecies;
+    const { rawVariants, cleanVariants } = await resolveAliases({
+      species: targetSpecies,
+      genes,
+      db: mongoDb
+    });
+    const expandedGenes = Array.from(
+      new Set([...rawVariants, ...cleanVariants])
+    ).filter(Boolean);
+
+    if (idType === "host") {
+      query.Host_Protein = { $in: expandedGenes };
+    } else {
+      query.Pathogen_Protein = { $in: expandedGenes };
+    }
   }
 
   const rows = await mongoDb
@@ -226,50 +439,105 @@ async function fetchDomainRowsMongo(mongoDb, table, idType, genes, domdbList) {
         ProteinA: 1,
         ProteinB: 1,
         Score: 1,
+        score: 1,
         DomainA_name: 1,
+        DomianA_name: 1,
+        DomainA_desc: 1,
         DomianA_desc: 1,
         DomainA_interpro: 1,
+        DomianA_interpro: 1,
         DomainB_name: 1,
+        DomianB_name: 1,
+        DomainB_desc: 1,
         DomianB_desc: 1,
         DomainB_interpro: 1,
+        DomianB_interpro: 1,
         intdb: 1
       }
     })
     .toArray();
 
   return rows.map((row) => ({
-    Host_Protein: row.Host_Protein,
-    Pathogen_Protein: row.Pathogen_Protein,
+    Host_Protein: cleanGeneId(row.Host_Protein),
+    Pathogen_Protein: cleanGeneId(row.Pathogen_Protein),
     ProteinA: row.ProteinA,
     ProteinB: row.ProteinB,
-    Score: row.Score,
-    DomainA_name: row.DomainA_name,
-    DomainA_desc: row.DomianA_desc,
-    DomainA_interpro: row.DomainA_interpro,
-    DomainB_name: row.DomainB_name,
-    DomainB_desc: row.DomianB_desc,
-    DomainB_interpro: row.DomainB_interpro,
+    Score: row.Score ?? row.score,
+    DomainA_name: row.DomainA_name ?? row.DomianA_name,
+    DomainA_desc: row.DomainA_desc ?? row.DomianA_desc,
+    DomainA_interpro: row.DomainA_interpro ?? row.DomianA_interpro,
+    DomainB_name: row.DomainB_name ?? row.DomianB_name,
+    DomainB_desc: row.DomainB_desc ?? row.DomianB_desc,
+    DomainB_interpro: row.DomainB_interpro ?? row.DomianB_interpro,
     intdb: row.intdb
   }));
 }
 
+function consensusRowKey(row) {
+  return `${row.Host_Protein}\0${row.Pathogen_Protein}\0${row.ProteinA_x || ""}\0${row.ProteinB_x || ""}\0${row.intdb_x || ""}\0${row.ProteinA_y || ""}\0${row.ProteinB_y || ""}\0${row.intdb || ""}\0${row.Method || ""}\0${row.PMID || ""}`;
+}
+
 function mergeConsensus(interologRows, domainRows) {
-  const domainByPair = new Map();
-  for (const row of domainRows) {
-    const key = `${row.Host_Protein}||${row.Pathogen_Protein}`;
-    const list = domainByPair.get(key) || [];
-    list.push(row);
-    domainByPair.set(key, list);
+  const domainByCleanPair = new Map();
+  const domainByBasePair = new Map();
+
+  for (const d of domainRows) {
+    const hClean = cleanGeneId(d.Host_Protein);
+    const pClean = cleanGeneId(d.Pathogen_Protein);
+    if (!hClean || !pClean) continue;
+
+    const normalizedDomain = {
+      ...d,
+      Host_Protein: hClean,
+      Pathogen_Protein: pClean
+    };
+
+    const cleanKey = `${hClean}||${pClean}`;
+    let cleanList = domainByCleanPair.get(cleanKey);
+    if (!cleanList) {
+      cleanList = [];
+      domainByCleanPair.set(cleanKey, cleanList);
+    }
+    cleanList.push(normalizedDomain);
+
+    const baseKey = `${toGeneBase(hClean).toLowerCase()}||${toGeneBase(pClean).toLowerCase()}`;
+    let baseList = domainByBasePair.get(baseKey);
+    if (!baseList) {
+      baseList = [];
+      domainByBasePair.set(baseKey, baseList);
+    }
+    baseList.push(normalizedDomain);
   }
 
   const merged = [];
+  const seen = new Set();
+
   for (const row of interologRows) {
-    const key = `${row.Host_Protein}||${row.Pathogen_Protein}`;
-    const matches = domainByPair.get(key) || [];
+    const hClean = cleanGeneId(row.Host_Protein);
+    const pClean = cleanGeneId(row.Pathogen_Protein);
+    if (!hClean || !pClean) continue;
+
+    const cleanKey = `${hClean}||${pClean}`;
+    let matches = domainByCleanPair.get(cleanKey);
+    if (!matches || matches.length === 0) {
+      const baseKey = `${toGeneBase(hClean).toLowerCase()}||${toGeneBase(pClean).toLowerCase()}`;
+      matches = domainByBasePair.get(baseKey) || [];
+    }
+
     for (const d of matches) {
-      merged.push({
-        Host_Protein: row.Host_Protein,
-        Pathogen_Protein: row.Pathogen_Protein,
+      const domainAName = d.DomainA_name ?? d.DomianA_name;
+      const domainADesc = d.DomainA_desc ?? d.DomianA_desc;
+      const domainAInterpro = d.DomainA_interpro ?? d.DomianA_interpro;
+      const domainBName = d.DomainB_name ?? d.DomianB_name;
+      const domainBDesc = d.DomainB_desc ?? d.DomianB_desc;
+      const domainBInterpro = d.DomainB_interpro ?? d.DomianB_interpro;
+      const domainScore = d.Score ?? d.score;
+
+      const record = {
+        Host_Protein: hClean,
+        Pathogen_Protein: pClean,
+        ProteinA: row.ProteinA,
+        ProteinB: row.ProteinB,
         ProteinA_x: row.ProteinA,
         ProteinB_x: row.ProteinB,
         intdb_x: row.intdb_x,
@@ -279,19 +547,30 @@ function mergeConsensus(interologRows, domainRows) {
         PMID: row.PMID,
         ProteinA_y: d.ProteinA,
         ProteinB_y: d.ProteinB,
-        score: d.Score,
-        DomianA_name: d.DomainA_name,
-        DomainA_desc: d.DomainA_desc,
-        DomianA_interpro: d.DomainA_interpro,
-        DomianB_name: d.DomainB_name,
-        DomainB_desc: d.DomainB_desc,
-        DomianB_interpro: d.DomainB_interpro,
+        Score: domainScore,
+        score: domainScore,
+        DomainA_name: domainAName,
+        DomianA_name: domainAName,
+        DomainA_desc: domainADesc,
+        DomainA_interpro: domainAInterpro,
+        DomianA_interpro: domainAInterpro,
+        DomainB_name: domainBName,
+        DomianB_name: domainBName,
+        DomainB_desc: domainBDesc,
+        DomainB_interpro: domainBInterpro,
+        DomianB_interpro: domainBInterpro,
         intdb: d.intdb
-      });
+      };
+
+      const dedupeKey = consensusRowKey(record);
+      if (!seen.has(dedupeKey)) {
+        seen.add(dedupeKey);
+        merged.push(record);
+      }
     }
   }
 
-  return dedupeRows(merged);
+  return merged;
 }
 
 async function runInterologJob(payload, geneCsv) {
@@ -300,12 +579,16 @@ async function runInterologJob(payload, geneCsv) {
     throw new HttpError(400, `Unsupported category for JS port: ${payload.category}`);
   }
 
-  const hostTable = assertSafeIdentifier(String(payload.hspecies || "").toLowerCase(), "host table");
-  const pathogenTable = assertSafeIdentifier(String(payload.pspecies || ""), "pathogen table");
+  const rawHost = String(payload.hspecies || "").trim();
+  const rawPathogen = String(payload.pspecies || "").trim();
+  assertSafeIdentifier(rawHost, "host table");
+  assertSafeIdentifier(rawPathogen, "pathogen table");
+
+  const hostSpecies = normalizeSpeciesKey(rawHost.replace(/^interolog_/i, ""));
+  const pathogenSpecies = normalizeSpeciesKey(rawPathogen.replace(/^interolog_/i, ""));
   const idType = String(payload.ids || "").toLowerCase();
   const genes = toGeneList(geneCsv);
-  const hostGenes = idType === "host" ? genes : [];
-  const pathogenGenes = idType === "pathogen" ? genes : [];
+
   const intdbList = parseDbList(payload.intdb).map((item) => item.toLowerCase());
   const domdbList = parseDbList(payload.domdb);
 
@@ -313,61 +596,65 @@ async function runInterologJob(payload, geneCsv) {
     throw new HttpError(400, "At least one interolog DB is required");
   }
 
+  if (payload.searchType === "keyword" && payload.keyword && genes.length === 0) {
+    return persistResults([]);
+  }
+
   const mongoDb = useDb(env.INTEROLOG_MONGO_DB);
 
   try {
-    const allInterologRows = [];
+    const [hostTable, pathogenTable] = await Promise.all([
+      resolveInterologCollectionName(mongoDb, rawHost),
+      resolveInterologCollectionName(mongoDb, rawPathogen)
+    ]);
 
-    for (const intdb of intdbList) {
-      const interologDb = assertSafeIdentifier(intdb, "interolog db");
-      const hostBlastRows = await fetchBlastRowsMongo(mongoDb, {
-        table: hostTable,
-        ident: payload.hi,
-        coverage: payload.hc,
-        evalue: payload.he,
-        intdb: interologDb,
-        genes: hostGenes
-      });
-      const pathogenBlastRows = await fetchBlastRowsMongo(mongoDb, {
-        table: pathogenTable,
-        ident: payload.pi,
-        coverage: payload.pc,
-        evalue: payload.pe,
-        intdb: interologDb,
-        genes: pathogenGenes
-      });
-
-      if (hostBlastRows.length === 0 || pathogenBlastRows.length === 0) {
-        continue;
-      }
-
-      const ppiTable = `${interologDb}s`;
-      const hostSseq = Array.from(new Set(hostBlastRows.map((row) => row.sseqid).filter(Boolean)));
-      const pathogenSseq = Array.from(new Set(pathogenBlastRows.map((row) => row.sseqid).filter(Boolean)));
-      const ppiRows = await fetchPpiRowsMongo(mongoDb, ppiTable, hostSseq, pathogenSseq);
-
-      if (ppiRows.length === 0) {
-        continue;
-      }
-
-      appendRows(allInterologRows, buildInterologRowsForDb(interologDb, hostBlastRows, pathogenBlastRows, ppiRows));
+    if (!hostTable || !pathogenTable) {
+      return persistResults([]);
     }
 
-    const interologRows = dedupeRows(allInterologRows);
-    if (method === "interolog") {
+    const hostGenes = idType === "host" ? genes : [];
+    const pathogenGenes = idType === "pathogen" ? genes : [];
+
+    const [expandedHostGenes, expandedPathogenGenes] = await Promise.all([
+      hostGenes.length > 0
+        ? resolveAliases({ species: hostSpecies, genes: hostGenes, db: mongoDb }).then(
+            ({ rawVariants, cleanVariants }) =>
+              Array.from(new Set([...rawVariants, ...cleanVariants])).filter(Boolean)
+          )
+        : Promise.resolve([]),
+      pathogenGenes.length > 0
+        ? resolveAliases({
+            species: pathogenSpecies,
+            genes: pathogenGenes,
+            db: mongoDb
+          }).then(({ rawVariants, cleanVariants }) =>
+            Array.from(new Set([...rawVariants, ...cleanVariants])).filter(Boolean)
+          )
+        : Promise.resolve([])
+    ]);
+
+    const interologRows = await buildInterologRecords({
+      mongoDb,
+      hostTable,
+      pathogenTable,
+      intdbList,
+      payload,
+      expandedHostGenes,
+      expandedPathogenGenes
+    });
+
+    if (method === "interolog" || interologRows.length === 0) {
       return persistResults(interologRows);
     }
 
-    const hostSpecies = String(payload.hspecies || "")
-      .replace(/^interolog_/i, "")
-      .trim()
-      .toLowerCase();
-    const pathogenSpecies = String(payload.pspecies || "")
-      .replace(/^interolog_/i, "")
-      .trim()
-      .toLowerCase();
-    const domainTable = assertSafeIdentifier(`${hostSpecies}_${pathogenSpecies}_domains`, "consensus domain table");
-    const domainRows = await fetchDomainRowsMongo(mongoDb, domainTable, idType, genes, domdbList);
+    const domainRows = await fetchDomainRowsForConsensus({
+      mongoDb,
+      hostSpecies,
+      pathogenSpecies,
+      idType,
+      genes,
+      domdbList
+    });
     const consensusRows = mergeConsensus(interologRows, domainRows);
     return persistResults(consensusRows);
   } catch (error) {
@@ -379,5 +666,9 @@ async function runInterologJob(payload, geneCsv) {
 }
 
 module.exports = {
-  runInterologJob
+  runInterologJob,
+  buildInterologRecords,
+  fetchInteractionRowsMongo,
+  fetchDomainRowsForConsensus,
+  mergeConsensus
 };

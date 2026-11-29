@@ -2,7 +2,14 @@ const { useDb, getOrCreateModel } = require("../db/mongoose");
 const { HttpError } = require("../errors/HttpError");
 const { parsePaging } = require("../utils/pagination");
 const { toGeneList, toGeneCsv } = require("../utils/genes");
+const { parseGeneId, cleanGeneId } = require("../utils/geneIds");
+const {
+  normalizeSpeciesKey,
+  parseHostPathogenKey,
+  resolveDomainCollectionName
+} = require("../utils/speciesRegistry");
 const { findGenesFromKeyword } = require("./annotationService");
+const { resolveAliases } = require("./aliasService");
 const { scoreRowsConfidence } = require("../utils/confidence");
 const {
   wheatSchema,
@@ -22,71 +29,88 @@ function asNonNegativeInt(value, fallback) {
   return Number.isFinite(parsed) && parsed >= 0 ? Math.floor(parsed) : fallback;
 }
 
-const DOMAIN_CACHE_TTL_MS = asPositiveInt(process.env.DOMAIN_CACHE_TTL_MS, 30000);
+const DOMAIN_CACHE_TTL_MS = asPositiveInt(process.env.DOMAIN_CACHE_TTL_MS, 60000);
 const DOMAIN_CACHE_MAX_ENTRIES = asPositiveInt(process.env.DOMAIN_CACHE_MAX_ENTRIES, 1000);
-const RESULT_CACHE_TTL_MS = asPositiveInt(process.env.RESULT_CACHE_TTL_MS, 15000);
-const RESULT_CACHE_MAX_ENTRIES = asPositiveInt(process.env.RESULT_CACHE_MAX_ENTRIES, 300);
+const RESULT_CACHE_TTL_MS = asPositiveInt(process.env.RESULT_CACHE_TTL_MS, 30000);
+const RESULT_CACHE_MAX_ENTRIES = asPositiveInt(process.env.RESULT_CACHE_MAX_ENTRIES, 500);
+const RESULT_SUMMARY_TTL_MS = asPositiveInt(
+  process.env.RESULT_SUMMARY_CACHE_TTL_MS,
+  5 * 60 * 1000
+);
+const RESULT_SUMMARY_MAX_ENTRIES = 1000;
+
 const domainCache = new Map();
 const resultCache = new Map();
+const resultSummaryCache = new Map();
 
-function getCacheEntry(key) {
-  const entry = domainCache.get(key);
+let lastDomainResultTs = 0;
+
+function nextDomainResultCollectionName() {
+  const now = Date.now();
+  lastDomainResultTs = now > lastDomainResultTs ? now : lastDomainResultTs + 1;
+  return `hpinet${lastDomainResultTs}results`;
+}
+
+function getMapCacheEntry(map, key) {
+  const entry = map.get(key);
   if (!entry) {
     return undefined;
   }
   if (entry.expiresAt <= Date.now()) {
-    domainCache.delete(key);
+    map.delete(key);
     return undefined;
   }
+  map.delete(key);
+  map.set(key, entry);
   return entry.value;
+}
+
+function setMapCacheEntry(map, key, value, ttlMs, maxEntries) {
+  if (map.has(key)) {
+    map.delete(key);
+  }
+  map.set(key, {
+    value,
+    expiresAt: Date.now() + ttlMs
+  });
+
+  while (map.size > maxEntries) {
+    const oldestKey = map.keys().next().value;
+    if (!oldestKey) {
+      break;
+    }
+    map.delete(oldestKey);
+  }
+}
+
+function getCacheEntry(key) {
+  return getMapCacheEntry(domainCache, key);
 }
 
 function setCacheEntry(key, value) {
-  if (domainCache.has(key)) {
-    domainCache.delete(key);
-  }
-  domainCache.set(key, {
-    value,
-    expiresAt: Date.now() + DOMAIN_CACHE_TTL_MS
-  });
-
-  while (domainCache.size > DOMAIN_CACHE_MAX_ENTRIES) {
-    const oldestKey = domainCache.keys().next().value;
-    if (!oldestKey) {
-      break;
-    }
-    domainCache.delete(oldestKey);
-  }
+  setMapCacheEntry(domainCache, key, value, DOMAIN_CACHE_TTL_MS, DOMAIN_CACHE_MAX_ENTRIES);
 }
 
 function getResultCacheEntry(key) {
-  const entry = resultCache.get(key);
-  if (!entry) {
-    return undefined;
-  }
-  if (entry.expiresAt <= Date.now()) {
-    resultCache.delete(key);
-    return undefined;
-  }
-  return entry.value;
+  return getMapCacheEntry(resultCache, key);
 }
 
 function setResultCacheEntry(key, value) {
-  if (resultCache.has(key)) {
-    resultCache.delete(key);
-  }
-  resultCache.set(key, {
-    value,
-    expiresAt: Date.now() + RESULT_CACHE_TTL_MS
-  });
+  setMapCacheEntry(resultCache, key, value, RESULT_CACHE_TTL_MS, RESULT_CACHE_MAX_ENTRIES);
+}
 
-  while (resultCache.size > RESULT_CACHE_MAX_ENTRIES) {
-    const oldestKey = resultCache.keys().next().value;
-    if (!oldestKey) {
-      break;
-    }
-    resultCache.delete(oldestKey);
-  }
+function getResultSummaryCacheEntry(key) {
+  return getMapCacheEntry(resultSummaryCache, key);
+}
+
+function setResultSummaryCacheEntry(key, value) {
+  setMapCacheEntry(
+    resultSummaryCache,
+    key,
+    value,
+    RESULT_SUMMARY_TTL_MS,
+    RESULT_SUMMARY_MAX_ENTRIES
+  );
 }
 
 function getCategorySchema(category) {
@@ -101,19 +125,63 @@ function escapeRegex(value) {
   return String(value || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function normalizeQueryText(q) {
+  return String(q || "").trim().replace(/\s+/g, " ");
+}
+
+function cleanInteractionRow(row) {
+  if (!row || typeof row !== "object") {
+    return row;
+  }
+  const next = { ...row };
+  if (typeof next.Host_Protein === "string" && next.Host_Protein) {
+    next.Host_Protein = cleanGeneId(next.Host_Protein);
+  }
+  if (typeof next.Pathogen_Protein === "string" && next.Pathogen_Protein) {
+    next.Pathogen_Protein = cleanGeneId(next.Pathogen_Protein);
+  }
+  return next;
+}
+
+function countUniqueCleaned(values) {
+  const unique = new Set();
+  for (const val of values || []) {
+    const cleaned = cleanGeneId(val);
+    if (cleaned) {
+      unique.add(cleaned);
+    }
+  }
+  return unique.size;
+}
+
 function buildQuickSearchClause(q, fields) {
-  const keyword = String(q || "").trim();
+  const keyword = normalizeQueryText(q);
   if (!keyword) {
     return null;
   }
   const regex = new RegExp(escapeRegex(keyword), "i");
-  return {
-    $or: fields.map((field) => ({ [field]: regex }))
-  };
+  const orClauses = fields.map((field) => ({ [field]: regex }));
+
+  if (!/\s/.test(keyword) && keyword.length >= 3) {
+    const parsed = parseGeneId(keyword);
+    const extraTokens = new Set();
+    if (parsed.clean && parsed.clean.toLowerCase() !== keyword.toLowerCase()) {
+      extraTokens.add(parsed.clean);
+    }
+    if (parsed.base && parsed.base.toLowerCase() !== keyword.toLowerCase()) {
+      extraTokens.add(parsed.base);
+    }
+    for (const token of extraTokens) {
+      const tokenRegex = new RegExp(escapeRegex(token), "i");
+      orClauses.push({ Host_Protein: tokenRegex });
+      orClauses.push({ Pathogen_Protein: tokenRegex });
+    }
+  }
+
+  return { $or: orClauses };
 }
 
-function withQuickSearch(baseQuery, q, fields) {
-  const clause = buildQuickSearchClause(q, fields);
+function withClause(baseQuery, clause) {
   if (!clause) {
     return baseQuery;
   }
@@ -125,6 +193,10 @@ function withQuickSearch(baseQuery, q, fields) {
   };
 }
 
+function withQuickSearch(baseQuery, q, fields) {
+  return withClause(baseQuery, buildQuickSearchClause(q, fields));
+}
+
 function getResultSearchFields(category) {
   if (category === "go" || category === "gosim") {
     return ["Host_Protein", "Pathogen_Protein", "Host_GO", "Pathogen_GO"];
@@ -132,7 +204,17 @@ function getResultSearchFields(category) {
   if (category === "phylo") {
     return ["Host_Protein", "Pathogen_Protein", "Host_Pattern", "Pathogen_Pattern"];
   }
-  return ["Host_Protein", "Pathogen_Protein", "ProteinA", "ProteinB", "intdb_x", "intdb", "Method", "Type", "PMID"];
+  return [
+    "Host_Protein",
+    "Pathogen_Protein",
+    "ProteinA",
+    "ProteinB",
+    "intdb_x",
+    "intdb",
+    "Method",
+    "Type",
+    "PMID"
+  ];
 }
 
 function getProjectionFields(category) {
@@ -171,10 +253,14 @@ function getProjectionFields(category) {
       intdb: 1,
       DomainA_name: 1,
       DomianA_name: 1,
+      DomainA_desc: 1,
+      DomianA_desc: 1,
       DomainA_interpro: 1,
       DomianA_interpro: 1,
       DomainB_name: 1,
       DomianB_name: 1,
+      DomainB_desc: 1,
+      DomianB_desc: 1,
       DomainB_interpro: 1,
       DomianB_interpro: 1
     };
@@ -185,6 +271,10 @@ function getProjectionFields(category) {
       Pathogen_Protein: 1,
       ProteinA: 1,
       ProteinB: 1,
+      ProteinA_x: 1,
+      ProteinB_x: 1,
+      ProteinA_y: 1,
+      ProteinB_y: 1,
       Method: 1,
       Type: 1,
       Confidence: 1,
@@ -195,10 +285,14 @@ function getProjectionFields(category) {
       intdb: 1,
       DomainA_name: 1,
       DomianA_name: 1,
+      DomainA_desc: 1,
+      DomianA_desc: 1,
       DomainA_interpro: 1,
       DomianA_interpro: 1,
       DomainB_name: 1,
       DomianB_name: 1,
+      DomainB_desc: 1,
+      DomianB_desc: 1,
       DomainB_interpro: 1,
       DomianB_interpro: 1
     };
@@ -244,28 +338,56 @@ function inferCategoryFromRows(rows, fallback = "interolog") {
 }
 
 async function getResults({ resultId, category, page, size, q }) {
-  const cacheKey = JSON.stringify({ type: "results", resultId, category, page, size, q: String(q || "") });
+  const normalizedQ = normalizeQueryText(q);
+  const cacheKey = JSON.stringify({
+    type: "results",
+    resultId,
+    category,
+    page,
+    size,
+    q: normalizedQ
+  });
   const cached = getResultCacheEntry(cacheKey);
   if (cached) {
     return cached;
   }
 
   const model = getResultModel(resultId, category);
-  const query = withQuickSearch({}, q, getResultSearchFields(category));
+  const query = withQuickSearch({}, normalizedQ, getResultSearchFields(category));
   const projection = getProjectionFields(category);
   const { pageSize, skip } = parsePaging(page, size, { defaultSize: 1000, maxSize: 10000 });
-  const [rawResults, total, host, pathogen] = await Promise.all([
+
+  const summaryKey = `result-summary|${resultId}|${category}|${normalizedQ}`;
+  const cachedSummary = getResultSummaryCacheEntry(summaryKey);
+
+  const summaryPromise = cachedSummary
+    ? Promise.resolve(cachedSummary)
+    : Promise.all([
+        model.countDocuments(query),
+        model.distinct("Host_Protein", query),
+        model.distinct("Pathogen_Protein", query)
+      ]).then(([total, host, pathogen]) => {
+        const summary = {
+          total,
+          hostcount: countUniqueCleaned(host),
+          pathogencount: countUniqueCleaned(pathogen)
+        };
+        setResultSummaryCacheEntry(summaryKey, summary);
+        return summary;
+      });
+
+  const [rawResults, summary] = await Promise.all([
     model.find(query, projection).limit(pageSize).skip(skip).lean().exec(),
-    model.countDocuments(query),
-    model.distinct("Host_Protein", query),
-    model.distinct("Pathogen_Protein", query)
+    summaryPromise
   ]);
-  const results = scoreRowsConfidence(rawResults, category);
+
+  const cleanedRows = rawResults.map(cleanInteractionRow);
+  const results = scoreRowsConfidence(cleanedRows, category);
   const response = {
     results,
-    total,
-    hostcount: host.length,
-    pathogencount: pathogen.length
+    total: summary.total,
+    hostcount: summary.hostcount,
+    pathogencount: summary.pathogencount
   };
   setResultCacheEntry(cacheKey, response);
   return response;
@@ -279,9 +401,10 @@ async function getNetwork({ resultId, category, limit, offset, sort }) {
   const safeLimit = Math.min(asPositiveInt(limit, 5000), 10000);
   const safeOffset = asNonNegativeInt(offset, 0);
   const safeSort = String(sort || "confidence_desc").toLowerCase();
-  const sortSpec = safeSort === "recent"
-    ? { _id: -1 }
-    : { Confidence: -1, Score: -1, score: -1, _id: -1 };
+  const sortSpec =
+    safeSort === "recent"
+      ? { _id: -1 }
+      : { Confidence: -1, Score: -1, score: -1, _id: -1 };
 
   const cacheKey = JSON.stringify({
     type: "network",
@@ -298,6 +421,17 @@ async function getNetwork({ resultId, category, limit, offset, sort }) {
 
   const db = useDb("hpinet_results");
   const model = getOrCreateModel(db, resultId, wheatSchema);
+
+  const totalCacheKey = `network-total|${resultId}`;
+  const cachedTotal = getResultSummaryCacheEntry(totalCacheKey);
+  const totalPromise =
+    cachedTotal !== undefined
+      ? Promise.resolve(cachedTotal)
+      : model.countDocuments({}).then((cnt) => {
+          setResultSummaryCacheEntry(totalCacheKey, cnt);
+          return cnt;
+        });
+
   const [rawResults, total] = await Promise.all([
     model
       .find({}, getProjectionFields(category || "interolog"))
@@ -306,10 +440,12 @@ async function getNetwork({ resultId, category, limit, offset, sort }) {
       .limit(safeLimit)
       .lean()
       .exec(),
-    model.countDocuments({})
+    totalPromise
   ]);
-  const resolvedCategory = inferCategoryFromRows(rawResults, category || "interolog");
-  const results = scoreRowsConfidence(rawResults, resolvedCategory);
+
+  const cleanedRows = rawResults.map(cleanInteractionRow);
+  const resolvedCategory = inferCategoryFromRows(cleanedRows, category || "interolog");
+  const results = scoreRowsConfidence(cleanedRows, resolvedCategory);
   const hostSet = new Set(results.map((row) => row.Host_Protein).filter(Boolean));
   const pathogenSet = new Set(results.map((row) => row.Pathogen_Protein).filter(Boolean));
   const returned = results.length;
@@ -335,44 +471,159 @@ async function downloadResults({ resultId, category }) {
   }
   const db = useDb("hpinet_results");
   const model = getOrCreateModel(db, resultId, wheatSchema);
-  const rawResults = await model.find({}, getProjectionFields(category || "interolog")).lean().exec();
-  const resolvedCategory = inferCategoryFromRows(rawResults, category || "interolog");
-  const results = scoreRowsConfidence(rawResults, resolvedCategory);
+  const rawResults = await model
+    .find({}, getProjectionFields(category || "interolog"))
+    .lean()
+    .exec();
+  const cleanedRows = rawResults.map(cleanInteractionRow);
+  const resolvedCategory = inferCategoryFromRows(cleanedRows, category || "interolog");
+  const results = scoreRowsConfidence(cleanedRows, resolvedCategory);
   return { results };
 }
 
-function getDomainModel(speciesKey) {
+async function getDomainModel(speciesKey) {
   if (!speciesKey) {
     throw new HttpError(400, "Missing required body field: species");
   }
-  const normalized = String(speciesKey).toLowerCase();
-  const table = normalized.endsWith("_domains") ? normalized : `${normalized}_domains`;
   const db = useDb("hpinetdb");
+  const table = await resolveDomainCollectionName(db, speciesKey);
   return getOrCreateModel(db, table, domainSchema);
 }
 
-function buildDomainBaseQuery(body) {
-  const query = {};
-  const intdb = Array.isArray(body.intdb)
-    ? body.intdb.map((item) => String(item || "").trim()).filter(Boolean)
-    : [];
-  if (intdb.length > 0) {
-    query.intdb = { $in: intdb };
-  }
-  return withQuickSearch(query, body.q, [
-    "Host_Protein",
-    "Pathogen_Protein",
-    "ProteinA",
-    "ProteinB",
-    "DomainA_name",
-    "DomianA_desc",
-    "DomainB_name",
-    "DomianB_desc",
-    "intdb"
-  ]);
+function resolvePairSpeciesFromBody(body) {
+  const parsedPair = parseHostPathogenKey(body.species);
+  const hostSpecies = normalizeSpeciesKey(body.host || parsedPair.hostLc);
+  const pathogenSpecies = normalizeSpeciesKey(body.pathogen || parsedPair.pathogenLc);
+  return { hostSpecies, pathogenSpecies };
 }
 
-function buildDomainQuerySignature({ model, body, query, genes }) {
+const DOMAIN_SEARCH_FIELDS = [
+  "Host_Protein",
+  "Pathogen_Protein",
+  "ProteinA",
+  "ProteinB",
+  "DomainA_name",
+  "DomianA_name",
+  "DomainA_desc",
+  "DomianA_desc",
+  "DomainA_interpro",
+  "DomianA_interpro",
+  "DomainB_name",
+  "DomianB_name",
+  "DomainB_desc",
+  "DomianB_desc",
+  "DomainB_interpro",
+  "DomianB_interpro",
+  "intdb"
+];
+
+async function buildDomainQuickSearchClause(q, hostSpecies, pathogenSpecies) {
+  const keyword = normalizeQueryText(q);
+  if (!keyword) {
+    return null;
+  }
+
+  const regex = new RegExp(escapeRegex(keyword), "i");
+  const orClauses = DOMAIN_SEARCH_FIELDS.map((field) => ({ [field]: regex }));
+
+  if (!/\s/.test(keyword) && keyword.length >= 3) {
+    const parsed = parseGeneId(keyword);
+    const [hostAliases, pathogenAliases] = await Promise.all([
+      hostSpecies
+        ? resolveAliases({ species: hostSpecies, genes: [keyword] })
+        : Promise.resolve({ rawVariants: [], cleanVariants: [] }),
+      pathogenSpecies
+        ? resolveAliases({ species: pathogenSpecies, genes: [keyword] })
+        : Promise.resolve({ rawVariants: [], cleanVariants: [] })
+    ]);
+
+    const hostCandidates = Array.from(
+      new Set([...hostAliases.rawVariants, ...hostAliases.cleanVariants])
+    ).filter(Boolean);
+    const pathogenCandidates = Array.from(
+      new Set([...pathogenAliases.rawVariants, ...pathogenAliases.cleanVariants])
+    ).filter(Boolean);
+
+    if (hostCandidates.length > 0) {
+      orClauses.push({ Host_Protein: { $in: hostCandidates } });
+    }
+    if (pathogenCandidates.length > 0) {
+      orClauses.push({ Pathogen_Protein: { $in: pathogenCandidates } });
+    }
+
+    if (parsed.base && parsed.base.toLowerCase() !== keyword.toLowerCase()) {
+      const baseRegex = new RegExp(escapeRegex(parsed.base), "i");
+      orClauses.push({ Host_Protein: baseRegex });
+      orClauses.push({ Pathogen_Protein: baseRegex });
+    }
+  }
+
+  return { $or: orClauses };
+}
+
+async function resolveDomainGenes(body) {
+  if (body.searchType !== "keyword") {
+    return toGeneList(body.genes);
+  }
+  const { hostSpecies, pathogenSpecies } = resolvePairSpeciesFromBody(body);
+  const species = body.ids === "host" ? hostSpecies : pathogenSpecies;
+  return findGenesFromKeyword({
+    anotType: body.anotType,
+    ids: body.ids,
+    species,
+    keyword: body.keyword
+  });
+}
+
+async function buildDomainQuery(body, rawGenes) {
+  const { hostSpecies, pathogenSpecies } = resolvePairSpeciesFromBody(body);
+  const baseQuery = {};
+
+  const intdb = Array.isArray(body.intdb)
+    ? Array.from(
+        new Set(
+          body.intdb
+            .map((item) => String(item || "").trim())
+            .filter(Boolean)
+            .flatMap((item) => [item, item.toUpperCase(), item.toLowerCase()])
+        )
+      )
+    : [];
+
+  if (intdb.length > 0) {
+    baseQuery.intdb = { $in: intdb };
+  }
+
+  const idt = String(body.idt || "").toLowerCase();
+  if (rawGenes.length > 0 || Boolean(body.keyword && body.searchType === "keyword")) {
+    let expandedGenes = [];
+    if (rawGenes.length > 0) {
+      const targetSpecies = idt === "host" ? hostSpecies : pathogenSpecies;
+      const { rawVariants, cleanVariants } = await resolveAliases({
+        species: targetSpecies,
+        genes: rawGenes
+      });
+      expandedGenes = Array.from(
+        new Set([...rawVariants, ...cleanVariants])
+      ).filter(Boolean);
+    }
+
+    if (idt === "host") {
+      baseQuery.Host_Protein = { $in: expandedGenes };
+    } else if (idt === "pathogen") {
+      baseQuery.Pathogen_Protein = { $in: expandedGenes };
+    }
+  }
+
+  const quickClause = await buildDomainQuickSearchClause(
+    body.q,
+    hostSpecies,
+    pathogenSpecies
+  );
+  return withClause(baseQuery, quickClause);
+}
+
+function buildDomainQuerySignature({ model, body, genes }) {
   return JSON.stringify({
     collection: model.collection.name,
     species: String(body.species || "").toLowerCase(),
@@ -383,56 +634,38 @@ function buildDomainQuerySignature({ model, body, query, genes }) {
     ids: String(body.ids || ""),
     host: String(body.host || ""),
     pathogen: String(body.pathogen || ""),
-    intdb: Array.isArray(body.intdb) ? [...body.intdb].map((item) => String(item || "")).sort() : [],
-    genes: [...genes].sort(),
-    query
+    q: normalizeQueryText(body.q),
+    intdb: Array.isArray(body.intdb)
+      ? [...body.intdb].map((item) => String(item || "")).sort()
+      : [],
+    genes: [...genes].sort()
   });
 }
 
 async function getDomainDownload(body) {
-  const model = getDomainModel(body.species);
-  const query = buildDomainBaseQuery(body);
-  const genes = toGeneList(body.genes);
-  if (genes.length > 0) {
-    if (body.idt === "host") {
-      query.Host_Protein = { $in: genes };
-    } else if (body.idt === "pathogen") {
-      query.Pathogen_Protein = { $in: genes };
-    }
-  }
-  const results = await model.find(query).lean().exec();
+  const model = await getDomainModel(body.species);
+  const rawGenes = await resolveDomainGenes(body);
+  const query = await buildDomainQuery(body, rawGenes);
+  const rawResults = await model.find(query).lean().exec();
+  const results = rawResults.map(cleanInteractionRow);
   return { results };
 }
 
-async function resolveDomainGenes(body) {
-  if (body.searchType !== "keyword") {
-    return toGeneList(body.genes);
-  }
-  const species = body.ids === "host" ? body.host : body.pathogen;
-  return findGenesFromKeyword({
-    anotType: body.anotType,
-    ids: body.ids,
-    species,
-    keyword: body.keyword
-  });
-}
-
 async function getDomainResults(body) {
-  const model = getDomainModel(body.species);
+  const model = await getDomainModel(body.species);
   const resultsDb = useDb("hpinet_results");
-  const { pageSize, skip } = parsePaging(body.page, body.size, { defaultSize: 10, maxSize: 1000 });
-  const query = buildDomainBaseQuery(body);
-  const genes = await resolveDomainGenes(body);
-  if (genes.length > 0 || Boolean(body.keyword)) {
-    if (body.idt === "host") {
-      query.Host_Protein = { $in: genes };
-    } else if (body.idt === "pathogen") {
-      query.Pathogen_Protein = { $in: genes };
-    }
-  }
+  const { pageSize, skip } = parsePaging(body.page, body.size, {
+    defaultSize: 10,
+    maxSize: 1000
+  });
 
-  const signature = buildDomainQuerySignature({ model, body, query, genes });
+  const rawGenes = await resolveDomainGenes(body);
+  const cleanGenes = Array.from(new Set(rawGenes.map(cleanGeneId).filter(Boolean)));
+  const query = await buildDomainQuery(body, rawGenes);
+
+  const signature = buildDomainQuerySignature({ model, body, genes: cleanGenes });
   const summaryKey = `domain-summary|${signature}`;
+  const resultIdKey = `domain-resultid|${signature}`;
   const pageKey = `domain-page|${signature}|${skip}|${pageSize}`;
 
   const cachedPage = getCacheEntry(pageKey);
@@ -450,8 +683,8 @@ async function getDomainResults(body) {
       ]).then(([total, host, pathogen]) => {
         const summary = {
           total,
-          hostcount: host.length,
-          pathogencount: pathogen.length
+          hostcount: countUniqueCleaned(host),
+          pathogencount: countUniqueCleaned(pathogen)
         };
         setCacheEntry(summaryKey, summary);
         return summary;
@@ -461,12 +694,19 @@ async function getDomainResults(body) {
     model.find(query).limit(pageSize).skip(skip).lean().exec(),
     summaryPromise
   ]);
-  const results = scoreRowsConfidence(rawResults, "domain");
 
-  const tableName = `hpinet${Date.now()}results`;
-  const collection = resultsDb.collection(tableName);
-  if (results.length > 0) {
-    await collection.insertMany(results);
+  const cleanedRows = rawResults.map(cleanInteractionRow);
+  const results = scoreRowsConfidence(cleanedRows, "domain");
+
+  let tableName = getCacheEntry(resultIdKey);
+  if (!tableName) {
+    tableName = nextDomainResultCollectionName();
+    setCacheEntry(resultIdKey, tableName);
+    if (skip === 0 && results.length > 0) {
+      const collection = resultsDb.collection(tableName);
+      const insertDocs = results.map(({ _id, ...rest }) => rest);
+      await collection.insertMany(insertDocs, { ordered: false });
+    }
   }
 
   const response = {
@@ -475,7 +715,7 @@ async function getDomainResults(body) {
     hostcount: summary.hostcount,
     pathogencount: summary.pathogencount,
     resultid: tableName,
-    genes: toGeneCsv(genes)
+    genes: toGeneCsv(cleanGenes)
   };
   setCacheEntry(pageKey, response);
   return response;
@@ -486,5 +726,6 @@ module.exports = {
   getNetwork,
   downloadResults,
   getDomainResults,
-  getDomainDownload
+  getDomainDownload,
+  getDomainModel
 };

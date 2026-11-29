@@ -1,67 +1,69 @@
 const { mongoose, useDb } = require("../db/mongoose");
 
+const BASE_GENE_FIELDS = {
+  gene: String,
+  gene_raw: String,
+  gene_base: String,
+  gene_base_lc: String,
+  species: String
+};
+
 const GO_SCHEMA = new mongoose.Schema(
   {
-    gene: String,
+    ...BASE_GENE_FIELDS,
     term: String,
     description: String,
     definition: String,
     evidence: String,
-    ontology: String,
-    species: String
+    ontology: String
   },
   { strict: false, versionKey: false }
 );
 
 const KEGG_SCHEMA = new mongoose.Schema(
   {
-    gene: String,
+    ...BASE_GENE_FIELDS,
     pathway: String,
-    description: String,
-    species: String
+    description: String
   },
   { strict: false, versionKey: false }
 );
 
 const INTERPRO_SCHEMA = new mongoose.Schema(
   {
-    gene: String,
+    ...BASE_GENE_FIELDS,
     length: Number,
     interpro_id: String,
     sourcedb: String,
     domain: String,
     domain_description: String,
-    score: Number,
-    species: String
+    score: Number
   },
   { strict: false, versionKey: false }
 );
 
 const LOCAL_SCHEMA = new mongoose.Schema(
   {
-    gene: String,
-    location: String,
-    species: String
+    ...BASE_GENE_FIELDS,
+    location: String
   },
   { strict: false, versionKey: false }
 );
 
 const TF_SCHEMA = new mongoose.Schema(
   {
-    gene: String,
-    tf_family: String,
-    species: String
+    ...BASE_GENE_FIELDS,
+    tf_family: String
   },
   { strict: false, versionKey: false }
 );
 
 const EFFECTOR_SCHEMA = new mongoose.Schema(
   {
-    gene: String,
+    ...BASE_GENE_FIELDS,
     length: Number,
     description: String,
-    type: String,
-    species: String
+    type: String
   },
   { strict: false, versionKey: false }
 );

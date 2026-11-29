@@ -19,7 +19,9 @@ router.get(
       species: req.query.species,
       sptype: req.query.sptype,
       page: req.query.page,
-      size: req.query.size
+      size: req.query.size,
+      q: req.query.q,
+      gene: req.query.gene
     });
     res.json(data);
   })
@@ -33,7 +35,9 @@ router.get(
       species: req.query.species,
       sptype: req.query.sptype,
       page: req.query.page,
-      size: req.query.size
+      size: req.query.size,
+      q: req.query.q,
+      gene: req.query.gene
     });
     res.json(data);
   })
@@ -47,7 +51,9 @@ router.get(
       species: req.query.species,
       sptype: req.query.sptype,
       page: req.query.page,
-      size: req.query.size
+      size: req.query.size,
+      q: req.query.q,
+      gene: req.query.gene
     });
     res.json(data);
   })
@@ -61,7 +67,9 @@ router.get(
       species: req.query.species,
       sptype: req.query.sptype,
       page: req.query.page,
-      size: req.query.size
+      size: req.query.size,
+      q: req.query.q,
+      gene: req.query.gene
     });
     res.json(data);
   })
@@ -75,7 +83,9 @@ router.get(
       species: req.query.species,
       sptype: req.query.sptype,
       page: req.query.page,
-      size: req.query.size
+      size: req.query.size,
+      q: req.query.q,
+      gene: req.query.gene
     });
     res.json(data);
   })
@@ -87,7 +97,9 @@ router.get(
     const data = await listEffector({
       species: req.query.species,
       page: req.query.page,
-      size: req.query.size
+      size: req.query.size,
+      q: req.query.q,
+      gene: req.query.gene
     });
     res.json(data);
   })

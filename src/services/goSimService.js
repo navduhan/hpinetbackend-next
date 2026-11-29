@@ -7,20 +7,24 @@ const env = require("../config/env");
 const { HttpError } = require("../errors/HttpError");
 const { useDb } = require("../db/mongoose");
 const { toGeneList } = require("../utils/genes");
+const { cleanGeneId } = require("../utils/geneIds");
+const {
+  normalizeSpeciesKey,
+  buildSpeciesCandidates
+} = require("../utils/speciesRegistry");
+const { resolveAliases } = require("./aliasService");
 
 const WANG_WEIGHTS = {
   is_a: 0.8,
   part_of: 0.6
 };
 
-let graphPromise = null;
+const goGraphCache = new Map();
+const inFlightGraphPromises = new Map();
+let lastGoResultTimestamp = 0;
 
 function round3(value) {
   return Number(value.toFixed(3));
-}
-
-function normalizeSpecies(value) {
-  return String(value || "").trim().toLowerCase();
 }
 
 function parseNumber(value, fallback = 0) {
@@ -117,7 +121,10 @@ async function ensureGoOboFile(oboPath) {
   }
 
   if (!env.GO_AUTO_DOWNLOAD_OBO) {
-    throw new HttpError(500, `Missing GO OBO file at ${oboPath}. Set GO_OBO_PATH or enable GO_AUTO_DOWNLOAD_OBO.`);
+    throw new HttpError(
+      500,
+      `Missing GO OBO file at ${oboPath}. Set GO_OBO_PATH or enable GO_AUTO_DOWNLOAD_OBO.`
+    );
   }
 
   await fs.promises.mkdir(path.dirname(oboPath), { recursive: true });
@@ -132,7 +139,10 @@ async function ensureGoOboFile(oboPath) {
   }
 
   if (!(await isReadableFile(oboPath))) {
-    throw new HttpError(500, `GO OBO download completed but file is unreadable: ${oboPath}`);
+    throw new HttpError(
+      500,
+      `GO OBO download completed but file is unreadable: ${oboPath}`
+    );
   }
 }
 
@@ -191,8 +201,6 @@ function parseTermBlock(lines) {
 }
 
 async function loadGoGraph(oboPath) {
-  await ensureGoOboFile(oboPath);
-
   const nodes = new Set();
   const parents = new Map();
   const children = new Map();
@@ -232,23 +240,28 @@ async function loadGoGraph(oboPath) {
     }
   }
 
-  for await (const lineRaw of rl) {
-    const line = lineRaw.trimEnd();
-    if (!line) {
-      continue;
+  try {
+    for await (const lineRaw of rl) {
+      const line = lineRaw.trimEnd();
+      if (!line) {
+        continue;
+      }
+      const blockMatch = line.match(/^\[([A-Za-z_]+)\]$/);
+      if (blockMatch) {
+        flushBlock();
+        blockType = blockMatch[1];
+        blockLines = [];
+        continue;
+      }
+      if (blockType) {
+        blockLines.push(line);
+      }
     }
-    const blockMatch = line.match(/^\[([A-Za-z_]+)\]$/);
-    if (blockMatch) {
-      flushBlock();
-      blockType = blockMatch[1];
-      blockLines = [];
-      continue;
-    }
-    if (blockType) {
-      blockLines.push(line);
-    }
+    flushBlock();
+  } finally {
+    rl.close();
+    stream.destroy();
   }
-  flushBlock();
 
   if (nodes.size < 2) {
     throw new HttpError(500, "GO graph parsing failed: graph is too small");
@@ -642,18 +655,34 @@ function getScoreFn(score) {
   return null;
 }
 
-async function getGoGraph() {
-  if (graphPromise) {
-    return graphPromise;
+async function getGoGraph(customOboPath = env.GO_OBO_PATH) {
+  const oboPath = path.resolve(customOboPath);
+  await ensureGoOboFile(oboPath);
+  const stat = await fs.promises.stat(oboPath);
+
+  const cached = goGraphCache.get(oboPath);
+  if (cached && cached.mtimeMs === stat.mtimeMs) {
+    return cached.graph;
   }
-  graphPromise = loadGoGraph(env.GO_OBO_PATH).catch((error) => {
-    graphPromise = null;
-    throw error;
-  });
-  return graphPromise;
+
+  if (inFlightGraphPromises.has(oboPath)) {
+    return inFlightGraphPromises.get(oboPath);
+  }
+
+  const promise = loadGoGraph(oboPath)
+    .then((graph) => {
+      goGraphCache.set(oboPath, { mtimeMs: stat.mtimeMs, graph });
+      return graph;
+    })
+    .finally(() => {
+      inFlightGraphPromises.delete(oboPath);
+    });
+
+  inFlightGraphPromises.set(oboPath, promise);
+  return promise;
 }
 
-function chooseGoCollection(db) {
+function chooseGoCollection() {
   const explicit = String(env.GO_MONGO_COLLECTION || "").trim();
   if (explicit) {
     return explicit;
@@ -676,42 +705,94 @@ async function fetchSpeciesGeneTerms({ collection, species, sptype, genes }) {
     return new Map();
   }
 
-  const baseQuery = {
+  const speciesCandidates = buildSpeciesCandidates(species);
+  if (speciesCandidates.length === 0) {
+    return new Map();
+  }
+
+  const { rawVariants, cleanVariants, baseLcVariants } = await resolveAliases({
     species,
-    gene: { $in: genes }
+    genes
+  });
+
+  const geneCandidates = Array.from(
+    new Set([...rawVariants, ...cleanVariants])
+  ).filter(Boolean);
+
+  const orClauses = [];
+  if (baseLcVariants.length > 0) {
+    orClauses.push({ gene_base_lc: { $in: baseLcVariants } });
+  }
+  if (geneCandidates.length > 0) {
+    orClauses.push({ gene: { $in: geneCandidates } });
+  }
+  if (orClauses.length === 0) {
+    return new Map();
+  }
+
+  const baseQuery = {
+    species: { $in: speciesCandidates },
+    $or: orClauses
   };
 
-  let rows = await collection
-    .find({ ...baseQuery, sptype }, { projection: { gene: 1, term: 1, terms: 1 } })
-    .toArray();
+  const projection = { gene: 1, term: 1, terms: 1 };
+  let rows = await collection.find({ ...baseQuery, sptype }, { projection }).toArray();
 
   if (rows.length === 0) {
-    rows = await collection
-      .find(baseQuery, { projection: { gene: 1, term: 1, terms: 1 } })
-      .toArray();
+    rows = await collection.find(baseQuery, { projection }).toArray();
   }
 
   const map = new Map();
   for (const row of rows) {
-    const gene = String(row.gene || "").trim();
-    if (!gene) {
+    const cleanGene = cleanGeneId(row.gene);
+    if (!cleanGene || cleanGene.toLowerCase() === "gene") {
       continue;
     }
-    map.set(gene, {
-      gene,
-      term: String(row.term || ""),
-      terms: toTermsArray(row)
-    });
+    const rowTerms = toTermsArray(row);
+    const existing = map.get(cleanGene);
+    if (existing) {
+      const mergedTerms = Array.from(new Set([...existing.terms, ...rowTerms]));
+      existing.terms = mergedTerms;
+      existing.term = mergedTerms.join("|");
+    } else {
+      map.set(cleanGene, {
+        gene: cleanGene,
+        term: rowTerms.join("|"),
+        terms: rowTerms
+      });
+    }
   }
   return map;
 }
 
+function nextGoResultCollectionName() {
+  const now = Date.now();
+  lastGoResultTimestamp = now > lastGoResultTimestamp ? now : lastGoResultTimestamp + 1;
+  return `hpinet${lastGoResultTimestamp}results`;
+}
+
 async function persistGoResults(records) {
   const resultsDb = useDb("hpinet_results");
-  const name = `hpinet${Date.now()}results`;
+  const name = nextGoResultCollectionName();
   const collection = resultsDb.collection(name);
   if (records.length > 0) {
     await collection.insertMany(records, { ordered: false });
+    if (records.length >= 500) {
+      await Promise.allSettled([
+        collection.createIndex(
+          { Confidence: -1 },
+          { background: true, name: "Confidence_-1" }
+        ),
+        collection.createIndex(
+          { Host_Protein: 1 },
+          { background: true, name: "Host_Protein_1" }
+        ),
+        collection.createIndex(
+          { Pathogen_Protein: 1 },
+          { background: true, name: "Pathogen_Protein_1" }
+        )
+      ]);
+    }
   } else {
     await collection.insertOne({ result: "no results" });
   }
@@ -723,15 +804,18 @@ async function runGoSimJob(payload) {
   const scoreName = String(payload.score || "").trim().toLowerCase();
   const threshold = parseNumber(payload.threshold, 0);
 
-  const hostSpecies = normalizeSpecies(payload.hspecies);
-  const pathogenSpecies = normalizeSpecies(payload.pspecies);
+  const hostSpecies = normalizeSpeciesKey(payload.hspecies);
+  const pathogenSpecies = normalizeSpeciesKey(payload.pspecies);
   if (!hostSpecies || !pathogenSpecies) {
     throw new HttpError(400, "Missing required fields: hspecies, pspecies");
   }
 
   const methodFn = getMethodFn(methodName);
   if (!methodFn) {
-    throw new HttpError(400, "Unsupported GO method. Supported: wang, resnik, lin, pekar, lowest_common_ancestor");
+    throw new HttpError(
+      400,
+      "Unsupported GO method. Supported: wang, resnik, lin, pekar, lowest_common_ancestor"
+    );
   }
   const scoreFn = getScoreFn(scoreName);
   if (!scoreFn) {
@@ -745,7 +829,7 @@ async function runGoSimJob(payload) {
   }
 
   const hpinetDb = useDb("hpinetdb");
-  const goCollection = hpinetDb.collection(chooseGoCollection(hpinetDb));
+  const goCollection = hpinetDb.collection(chooseGoCollection());
   const [hostMap, pathogenMap, graph] = await Promise.all([
     fetchSpeciesGeneTerms({
       collection: goCollection,
@@ -780,8 +864,8 @@ async function runGoSimJob(payload) {
         continue;
       }
       results.push({
-        Host_Protein: hostRow.gene,
-        Pathogen_Protein: pathogenRow.gene,
+        Host_Protein: cleanGeneId(hostRow.gene),
+        Pathogen_Protein: cleanGeneId(pathogenRow.gene),
         Host_GO: hostRow.terms.join(" | "),
         Pathogen_GO: pathogenRow.terms.join(" | "),
         Score: score,
@@ -794,5 +878,6 @@ async function runGoSimJob(payload) {
 }
 
 module.exports = {
-  runGoSimJob
+  runGoSimJob,
+  getGoGraph
 };

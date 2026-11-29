@@ -5,6 +5,16 @@ const env = require("../config/env");
 const { HttpError } = require("../errors/HttpError");
 const { useDb } = require("../db/mongoose");
 const { toGeneList } = require("../utils/genes");
+const { cleanGeneId } = require("../utils/geneIds");
+const { normalizeSpeciesKey } = require("../utils/speciesRegistry");
+const {
+  resolveSpeciesFastaPath,
+  getFastaIndex,
+  findFastaEntry,
+  readEntrySequence
+} = require("./sequenceService");
+
+let lastPhyloResultTimestamp = 0;
 
 function asNumber(value, fallback = 0) {
   const parsed = Number(value);
@@ -32,82 +42,33 @@ function getBlastCacheRoot() {
   return path.join(env.PHYLO_ROOT, "blast_cache");
 }
 
-function getFastaMapPath() {
-  const configured = String(process.env.PHYLO_FASTA_MAP_PATH || "").trim();
-  if (configured) {
-    return path.resolve(configured);
-  }
-  return path.join(env.PHYLO_ROOT, "fasta-map.json");
-}
-
-async function loadFastaMap() {
-  const file = getFastaMapPath();
-  try {
-    const raw = await fs.readFile(file, "utf-8");
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") {
-      return new Map();
-    }
-    const map = new Map();
-    Object.entries(parsed).forEach(([key, value]) => {
-      const k = String(key || "").trim().toLowerCase();
-      const v = String(value || "").trim();
-      if (k && v) {
-        map.set(k, v);
-      }
-    });
-    return map;
-  } catch {
-    return new Map();
-  }
-}
-
-function mappedFastaPath(value) {
-  const input = String(value || "").trim();
-  if (!input) return null;
-  if (path.isAbsolute(input)) return input;
-  return path.join(env.PHYLO_ROOT, "data", input);
-}
-
-async function resolveSpeciesFasta(species) {
-  const normalized = String(species || "").trim();
-  const map = await loadFastaMap();
-  const mapped = mappedFastaPath(map.get(normalized.toLowerCase()));
-  const direct = path.join(env.PHYLO_ROOT, "data", `${normalized}.fa`);
-  const lower = path.join(env.PHYLO_ROOT, "data", `${normalized.toLowerCase()}.fa`);
-  const candidates = [mapped, direct, lower].filter(Boolean);
-  for (const item of candidates) {
-    if (await pathExists(item)) {
-      return item;
-    }
-  }
-
-  const target = `${normalized.toLowerCase()}.fa`;
-  try {
-    const files = await fs.readdir(path.join(env.PHYLO_ROOT, "data"), { withFileTypes: true });
-    for (const file of files) {
-      if (file.isFile() && file.name.toLowerCase() === target) {
-        return path.join(env.PHYLO_ROOT, "data", file.name);
-      }
-    }
-  } catch {
-    // keep fallthrough to clear HttpError
-  }
-  throw new HttpError(404, `FASTA file not found for species '${normalized}'`);
-}
-
-async function resolveCachedBlastFile({ cacheRoot, genomePool, species, dbName, index }) {
+async function resolveCachedBlastFile({
+  cacheRoot,
+  genomePool,
+  species,
+  rawSpecies,
+  dbName,
+  index
+}) {
   const pool = normalizePoolName(genomePool);
-  const candidates = [
-    path.join(cacheRoot, pool, species, `${dbName}.tsv`),
-    path.join(cacheRoot, pool, species, `${dbName}.txt`),
-    path.join(cacheRoot, pool, species, `${dbName}.blast.tsv`),
-    path.join(cacheRoot, pool, species, `${dbName}.blast.txt`),
-    path.join(cacheRoot, pool, species, `${species}_blast_${index}.tsv`),
-    path.join(cacheRoot, pool, species, `${species}_blast_${index}.txt`),
-    path.join(cacheRoot, pool, `${species}_blast_${index}.tsv`),
-    path.join(cacheRoot, pool, `${species}_blast_${index}.txt`)
-  ];
+  const speciesVariants = Array.from(
+    new Set([species, rawSpecies].map((s) => String(s || "").trim()).filter(Boolean))
+  );
+
+  const candidates = [];
+  for (const sp of speciesVariants) {
+    candidates.push(
+      path.join(cacheRoot, pool, sp, `${dbName}.tsv`),
+      path.join(cacheRoot, pool, sp, `${dbName}.txt`),
+      path.join(cacheRoot, pool, sp, `${dbName}.blast.tsv`),
+      path.join(cacheRoot, pool, sp, `${dbName}.blast.txt`),
+      path.join(cacheRoot, pool, sp, `${sp}_blast_${index}.tsv`),
+      path.join(cacheRoot, pool, sp, `${sp}_blast_${index}.txt`),
+      path.join(cacheRoot, pool, `${sp}_blast_${index}.tsv`),
+      path.join(cacheRoot, pool, `${sp}_blast_${index}.txt`)
+    );
+  }
+
   for (const file of candidates) {
     if (await pathExists(file)) {
       return file;
@@ -162,44 +123,39 @@ async function loadPoolEntries(poolFile) {
     .filter(Boolean);
 }
 
-async function loadSelectedFastaRecords(fastaPath, geneIds) {
-  const wanted = new Set(geneIds);
-  if (wanted.size === 0) {
+async function loadSelectedFastaRecords(species, fastaPath, geneIds) {
+  if (!Array.isArray(geneIds) || geneIds.length === 0) {
     return [];
   }
-  const content = await fs.readFile(fastaPath, "utf-8");
-  const lines = content.split(/\r?\n/);
 
+  const normSpecies = normalizeSpeciesKey(species);
+  const index = await getFastaIndex(fastaPath);
+  const seenRawIds = new Set();
+  const seenCleanIds = new Set();
   const records = [];
-  let currentId = "";
-  let currentSeq = [];
 
-  function flush() {
-    if (!currentId) {
-      return;
-    }
-    if (wanted.has(currentId)) {
-      records.push({
-        id: currentId,
-        seq: currentSeq.join("")
-      });
-    }
-  }
-
-  for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line) {
+  for (const requestedGene of geneIds) {
+    const entry = await findFastaEntry(index, normSpecies, requestedGene);
+    if (!entry || seenRawIds.has(entry.id)) {
       continue;
     }
-    if (line.startsWith(">")) {
-      flush();
-      currentId = line.slice(1).trim().split(/\s+/)[0] || "";
-      currentSeq = [];
+    const cleanId = cleanGeneId(entry.id);
+    if (seenCleanIds.has(cleanId)) {
       continue;
     }
-    currentSeq.push(line);
+    const seq = await readEntrySequence(fastaPath, entry);
+    if (!seq) {
+      continue;
+    }
+    seenRawIds.add(entry.id);
+    seenCleanIds.add(cleanId);
+    records.push({
+      id: entry.id,
+      cleanId,
+      seq
+    });
   }
-  flush();
+
   return records;
 }
 
@@ -252,11 +208,23 @@ function runDiamondBlast({ dbPath, queryFasta, evalue, outputFile }) {
       if (code !== 0) {
         const msg = String(stderr || "").trim();
         if (msg.includes("older version of Diamond and is incompatible")) {
-          reject(new HttpError(500, "DIAMOND DB compatibility error", `Rebuild .dmnd for '${dbPath}' with current DIAMOND. ${msg}`));
+          reject(
+            new HttpError(
+              500,
+              "DIAMOND DB compatibility error",
+              `Rebuild .dmnd for '${dbPath}' with current DIAMOND. ${msg}`
+            )
+          );
           return;
         }
         if (msg.includes("not compiled with support for BLAST databases")) {
-          reject(new HttpError(500, "DIAMOND build missing BLAST-DB support", `${msg}. Use .dmnd databases generated by 'diamond makedb'.`));
+          reject(
+            new HttpError(
+              500,
+              "DIAMOND build missing BLAST-DB support",
+              `${msg}. Use .dmnd databases generated by 'diamond makedb'.`
+            )
+          );
           return;
         }
         reject(new HttpError(500, "DIAMOND blast failed", msg || `Exit code ${code}`));
@@ -288,15 +256,17 @@ async function buildPresenceSet(blastFile, identityCutoff, coverageCutoff) {
     const qcovhsp = asNumber(parts[5], 0);
     if (pident > identityCutoff && qcovhsp > coverageCutoff) {
       seen.add(qseqid);
+      seen.add(cleanGeneId(qseqid));
     }
   }
   return seen;
 }
 
-function appendPattern(patternMap, geneIds, presentSet) {
-  for (let i = 0; i < geneIds.length; i += 1) {
-    const geneId = geneIds[i];
-    patternMap[i] += presentSet.has(geneId) ? "1" : "0";
+function appendPattern(patternMap, records, presentSet) {
+  for (let i = 0; i < records.length; i += 1) {
+    const rec = records[i];
+    const present = presentSet.has(rec.id) || presentSet.has(rec.cleanId);
+    patternMap[i] += present ? "1" : "0";
   }
 }
 
@@ -326,11 +296,7 @@ function levenshteinDistance(a, b) {
     curr[0] = i;
     for (let j = 1; j <= m; j += 1) {
       const cost = a[i - 1] === b[j - 1] ? 0 : 1;
-      curr[j] = Math.min(
-        prev[j] + 1,
-        curr[j - 1] + 1,
-        prev[j - 1] + cost
-      );
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
     }
     for (let j = 0; j <= m; j += 1) {
       prev[j] = curr[j];
@@ -340,13 +306,36 @@ function levenshteinDistance(a, b) {
   return prev[m];
 }
 
+function nextPhyloResultCollectionName() {
+  const now = Date.now();
+  lastPhyloResultTimestamp =
+    now > lastPhyloResultTimestamp ? now : lastPhyloResultTimestamp + 1;
+  return `hpinet${lastPhyloResultTimestamp}results`;
+}
+
 async function persistPhyloResults(records) {
   const resultsDb = useDb("hpinet_results");
-  const name = `hpinet${Date.now()}results`;
+  const name = nextPhyloResultCollectionName();
   const collection = resultsDb.collection(name);
 
   if (records.length > 0) {
     await collection.insertMany(records, { ordered: false });
+    if (records.length >= 500) {
+      await Promise.allSettled([
+        collection.createIndex(
+          { Confidence: -1 },
+          { background: true, name: "Confidence_-1" }
+        ),
+        collection.createIndex(
+          { Host_Protein: 1 },
+          { background: true, name: "Host_Protein_1" }
+        ),
+        collection.createIndex(
+          { Pathogen_Protein: 1 },
+          { background: true, name: "Pathogen_Protein_1" }
+        )
+      ]);
+    }
   } else {
     await collection.insertOne({ result: "no results" });
   }
@@ -354,8 +343,8 @@ async function persistPhyloResults(records) {
 }
 
 function buildPairwiseScores({
-  hostGeneIds,
-  pathogenGeneIds,
+  hostRecords,
+  pathogenRecords,
   hostPatterns,
   pathogenPatterns,
   threshold,
@@ -363,17 +352,21 @@ function buildPairwiseScores({
   nullPattern
 }) {
   const rows = [];
-  for (let h = 0; h < hostGeneIds.length; h += 1) {
+  for (let h = 0; h < hostRecords.length; h += 1) {
     if (hostPatterns[h] === nullPattern) {
       continue;
     }
-    for (let p = 0; p < pathogenGeneIds.length; p += 1) {
+    const hostProtein = cleanGeneId(hostRecords[h].cleanId || hostRecords[h].id);
+    for (let p = 0; p < pathogenRecords.length; p += 1) {
       const distance = levenshteinDistance(hostPatterns[h], pathogenPatterns[p]);
       const score = (genomeNumber - distance) / genomeNumber;
       if (score >= threshold) {
+        const pathogenProtein = cleanGeneId(
+          pathogenRecords[p].cleanId || pathogenRecords[p].id
+        );
         rows.push({
-          Host_Protein: hostGeneIds[h],
-          Pathogen_Protein: pathogenGeneIds[p],
+          Host_Protein: hostProtein,
+          Pathogen_Protein: pathogenProtein,
           Score: score,
           Host_Pattern: hostPatterns[h],
           Pathogen_Pattern: pathogenPatterns[p]
@@ -385,8 +378,10 @@ function buildPairwiseScores({
 }
 
 async function runPhyloJob(payload) {
-  const host = String(payload.hspecies || "").trim();
-  const pathogen = String(payload.pspecies || "").trim();
+  const rawHost = String(payload.hspecies || "").trim();
+  const rawPathogen = String(payload.pspecies || "").trim();
+  const host = normalizeSpeciesKey(rawHost);
+  const pathogen = normalizeSpeciesKey(rawPathogen);
   if (!host || !pathogen) {
     throw new HttpError(400, "Missing required fields: hspecies, pspecies");
   }
@@ -414,19 +409,21 @@ async function runPhyloJob(payload) {
     throw new HttpError(500, `Invalid phylo pool '${genomePool}': expected at least 2 genomes`);
   }
 
-  const hostFasta = await resolveSpeciesFasta(host);
-  const pathogenFasta = await resolveSpeciesFasta(pathogen);
+  const [hostFasta, pathogenFasta] = await Promise.all([
+    resolveSpeciesFastaPath(rawHost),
+    resolveSpeciesFastaPath(rawPathogen)
+  ]);
 
-  const hostRecords = await loadSelectedFastaRecords(hostFasta, hostGenes);
-  const pathogenRecords = await loadSelectedFastaRecords(pathogenFasta, pathogenGenes);
+  const [hostRecords, pathogenRecords] = await Promise.all([
+    loadSelectedFastaRecords(host, hostFasta, hostGenes),
+    loadSelectedFastaRecords(pathogen, pathogenFasta, pathogenGenes)
+  ]);
   if (hostRecords.length === 0 || pathogenRecords.length === 0) {
     return persistPhyloResults([]);
   }
 
-  const hostGeneIds = hostRecords.map((item) => item.id);
-  const pathogenGeneIds = pathogenRecords.map((item) => item.id);
-  const hostPatterns = Object.fromEntries(hostGeneIds.map((_, idx) => [idx, ""]));
-  const pathogenPatterns = Object.fromEntries(pathogenGeneIds.map((_, idx) => [idx, ""]));
+  const hostPatterns = Object.fromEntries(hostRecords.map((_, idx) => [idx, ""]));
+  const pathogenPatterns = Object.fromEntries(pathogenRecords.map((_, idx) => [idx, ""]));
 
   const blastCacheRoot = getBlastCacheRoot();
   let tempDir = "";
@@ -457,6 +454,7 @@ async function runPhyloJob(payload) {
         cacheRoot: blastCacheRoot,
         genomePool,
         species: host,
+        rawSpecies: rawHost,
         dbName,
         index: i
       });
@@ -464,6 +462,7 @@ async function runPhyloJob(payload) {
         cacheRoot: blastCacheRoot,
         genomePool,
         species: pathogen,
+        rawSpecies: rawPathogen,
         dbName,
         index: i
       });
@@ -492,16 +491,18 @@ async function runPhyloJob(payload) {
         });
       }
 
-      const hostPresent = await buildPresenceSet(hostBlastFile, hi, hc);
-      const pathogenPresent = await buildPresenceSet(pathogenBlastFile, pi, pc);
-      appendPattern(hostPatterns, hostGeneIds, hostPresent);
-      appendPattern(pathogenPatterns, pathogenGeneIds, pathogenPresent);
+      const [hostPresent, pathogenPresent] = await Promise.all([
+        buildPresenceSet(hostBlastFile, hi, hc),
+        buildPresenceSet(pathogenBlastFile, pi, pc)
+      ]);
+      appendPattern(hostPatterns, hostRecords, hostPresent);
+      appendPattern(pathogenPatterns, pathogenRecords, pathogenPresent);
     }
 
     const nullPattern = "0".repeat(genomeNumber - 1);
     const rows = buildPairwiseScores({
-      hostGeneIds,
-      pathogenGeneIds,
+      hostRecords,
+      pathogenRecords,
       hostPatterns,
       pathogenPatterns,
       threshold,
@@ -523,5 +524,6 @@ async function runPhyloJob(payload) {
 }
 
 module.exports = {
-  runPhyloJob
+  runPhyloJob,
+  loadSelectedFastaRecords
 };

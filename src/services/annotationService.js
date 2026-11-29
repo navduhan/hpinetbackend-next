@@ -2,7 +2,15 @@ const { getAnnotationModels } = require("../models/annotationModels");
 const { useDb } = require("../db/mongoose");
 const { HttpError } = require("../errors/HttpError");
 const { parsePaging } = require("../utils/pagination");
-const { ciContains, ciExact } = require("../utils/regex");
+const { escapeRegex, ciContains } = require("../utils/regex");
+const { toGeneList } = require("../utils/genes");
+const { parseGeneId, cleanGeneId, toGeneBase } = require("../utils/geneIds");
+const {
+  normalizeSpeciesKey,
+  buildSpeciesCandidates,
+  resolveDomainCollectionName
+} = require("../utils/speciesRegistry");
+const { resolveAliases } = require("./aliasService");
 
 function asPositiveInt(value, fallback) {
   const parsed = Number(value);
@@ -12,6 +20,15 @@ function asPositiveInt(value, fallback) {
 const CACHE_TTL_MS = asPositiveInt(process.env.ANNOTATION_CACHE_TTL_MS, 30000);
 const CACHE_MAX_ENTRIES = asPositiveInt(process.env.ANNOTATION_CACHE_MAX_ENTRIES, 2000);
 const queryCache = new Map();
+
+const TYPE_SEARCH_FIELDS = Object.freeze({
+  go: ["gene", "term", "description", "definition", "evidence", "ontology"],
+  kegg: ["gene", "pathway", "description"],
+  interpro: ["gene", "interpro_id", "sourcedb", "domain", "domain_description"],
+  local: ["gene", "location"],
+  tf: ["gene", "tf_family"],
+  effector: ["gene", "description", "type"]
+});
 
 function getCache(key) {
   const cached = queryCache.get(key);
@@ -43,16 +60,44 @@ function setCache(key, value) {
   }
 }
 
-function dedupeRows(rows) {
+function formatAnnotationRow(row) {
+  if (!row || typeof row !== "object") {
+    return row;
+  }
+  const rawGene = row.gene;
+  const cleaned = rawGene ? cleanGeneId(rawGene) : rawGene;
+  const base = row.gene_base || (rawGene ? toGeneBase(rawGene) : "");
+  return {
+    ...row,
+    gene: cleaned,
+    gene_base: base
+  };
+}
+
+function isHeaderJunkRow(row) {
+  if (!row) return true;
+  const gene = String(row.gene ?? "").trim().toLowerCase();
+  const sp = String(row.species ?? "").trim().toLowerCase();
+  return !gene || gene === "gene" || !sp || sp === "species";
+}
+
+function dedupeBundleRows(rows) {
   const seen = new Set();
-  return rows.filter((row) => {
-    const key = JSON.stringify(row);
+  const out = [];
+  for (const rawRow of rows) {
+    if (isHeaderJunkRow(rawRow)) {
+      continue;
+    }
+    const formatted = formatAnnotationRow(rawRow);
+    const { _id, gene_raw, ...comparable } = formatted;
+    const key = JSON.stringify(comparable);
     if (seen.has(key)) {
-      return false;
+      continue;
     }
     seen.add(key);
-    return true;
-  });
+    out.push(formatted);
+  }
+  return out;
 }
 
 function resolveModel(type, sptype) {
@@ -84,52 +129,114 @@ function normalizeSpecies(species) {
   return String(species || "").trim();
 }
 
-function normalizeGene(gene) {
-  return String(gene || "").trim();
+function normalizeWhitespace(value) {
+  return String(value ?? "").trim().replace(/\s+/g, " ");
 }
 
-function buildSpeciesCandidates(species) {
-  const base = normalizeSpecies(species);
-  const set = new Set([base]);
-  if (base) {
-    set.add(base.toLowerCase());
-    set.add(base.toUpperCase());
-    set.add(base.charAt(0).toUpperCase() + base.slice(1).toLowerCase());
+function buildGeneMatchClause(aliases) {
+  const { rawVariants = [], cleanVariants = [], baseLcVariants = [] } = aliases || {};
+  const geneIn = Array.from(new Set([...rawVariants, ...cleanVariants])).filter(Boolean);
+  const orClauses = [];
+  if (baseLcVariants.length > 0) {
+    orClauses.push({ gene_base_lc: { $in: baseLcVariants } });
   }
-  return Array.from(set).filter(Boolean);
-}
-
-function buildGeneCandidates(gene) {
-  const base = normalizeGene(gene);
-  const set = new Set([base]);
-  if (base.includes(".")) {
-    set.add(base.split(".")[0]);
+  if (geneIn.length > 0) {
+    orClauses.push({ gene: { $in: geneIn } });
   }
-  return Array.from(set).filter(Boolean);
+  if (orClauses.length === 0) {
+    return null;
+  }
+  return orClauses.length === 1 ? orClauses[0] : { $or: orClauses };
 }
 
-async function findBundleRows(model, species, gene) {
+async function buildAnnotationFilter({ species, type, gene, q }) {
   const speciesCandidates = buildSpeciesCandidates(species);
-  const geneCandidates = buildGeneCandidates(gene);
-  const fastFilter = {
-    species: { $in: speciesCandidates },
-    gene: { $in: geneCandidates }
-  };
-
-  const fastRows = await model.find(fastFilter).lean().exec();
-  if (fastRows.length > 0) {
-    return fastRows;
+  if (speciesCandidates.length === 0) {
+    return null;
   }
 
-  const relaxedFilter = {
-    species: ciContains(species),
-    $or: geneCandidates.map((item) => ({ gene: ciExact(item) }))
+  const andClauses = [
+    { species: { $in: speciesCandidates } },
+    { gene: { $nin: ["gene", "Gene", "GENE", "", null] } }
+  ];
+
+  const geneList = toGeneList(gene);
+  if (geneList.length > 0) {
+    const aliases = await resolveAliases({ species, genes: geneList });
+    const geneClause = buildGeneMatchClause(aliases);
+    if (geneClause) {
+      andClauses.push(geneClause);
+    }
+  }
+
+  const normalizedQ = normalizeWhitespace(q);
+  if (normalizedQ) {
+    const searchFields = TYPE_SEARCH_FIELDS[type] || ["gene"];
+    const orClauses = searchFields.map((field) => ({
+      [field]: ciContains(normalizedQ)
+    }));
+
+    if (type === "interpro") {
+      const numeric = Number(normalizedQ);
+      if (Number.isInteger(numeric) && numeric > 0 && /^\d+$/.test(normalizedQ)) {
+        orClauses.push({ length: numeric });
+      }
+    }
+
+    if (!/\s/.test(normalizedQ) && normalizedQ.length >= 3) {
+      const parsedQ = parseGeneId(normalizedQ);
+      if (parsedQ.baseLc) {
+        orClauses.push({
+          gene_base_lc: new RegExp(`^${escapeRegex(parsedQ.baseLc)}`)
+        });
+      }
+      const qAliases = await resolveAliases({ species, genes: [normalizedQ] });
+      const aliasGenes = Array.from(
+        new Set([...qAliases.rawVariants, ...qAliases.cleanVariants])
+      ).filter(Boolean);
+      if (aliasGenes.length > 0) {
+        orClauses.push({ gene: { $in: aliasGenes } });
+      }
+      if (qAliases.baseLcVariants.length > 0) {
+        orClauses.push({ gene_base_lc: { $in: qAliases.baseLcVariants } });
+      }
+      if (parsedQ.base && parsedQ.base.toLowerCase() !== normalizedQ.toLowerCase()) {
+        orClauses.push({
+          gene: new RegExp(`^${escapeRegex(parsedQ.base)}`, "i")
+        });
+      }
+    }
+
+    andClauses.push({ $or: orClauses });
+  }
+
+  return andClauses.length === 1 ? andClauses[0] : { $and: andClauses };
+}
+
+async function findBundleRows(model, species, gene, preResolvedAliases = null) {
+  const speciesCandidates = buildSpeciesCandidates(species);
+  if (speciesCandidates.length === 0 || !gene) {
+    return [];
+  }
+
+  const aliases =
+    preResolvedAliases || (await resolveAliases({ species, genes: [gene] }));
+  const geneClause = buildGeneMatchClause(aliases);
+  if (!geneClause) {
+    return [];
+  }
+
+  const filter = {
+    species: { $in: speciesCandidates },
+    ...geneClause
   };
-  return model.find(relaxedFilter).lean().exec();
+
+  const rows = await model.find(filter).lean().exec();
+  return rows.filter((row) => !isHeaderJunkRow(row)).map(formatAnnotationRow);
 }
 
 function buildPlantSnapshotKey(host, pathogen) {
-  return `${String(host || "").trim().toLowerCase()}__${String(pathogen || "").trim().toLowerCase()}`;
+  return `${normalizeSpeciesKey(host)}__${normalizeSpeciesKey(pathogen)}`;
 }
 
 function getPlantSnapshotCollection() {
@@ -137,9 +244,9 @@ function getPlantSnapshotCollection() {
   return hpinetDb.collection("plant_snapshots");
 }
 
-async function fetchListWithCache({ model, filter, speciesKey, strategy, pageSize, skip }) {
+async function fetchListWithCache({ model, filter, cacheScope, pageSize, skip }) {
   const collection = model.collection.name;
-  const scope = `${collection}|${strategy}|${speciesKey.toLowerCase()}`;
+  const scope = `${collection}|${cacheScope}`;
   const dataKey = `${scope}|list|${skip}|${pageSize}`;
   const countKey = `${scope}|count`;
 
@@ -149,12 +256,19 @@ async function fetchListWithCache({ model, filter, speciesKey, strategy, pageSiz
     return { data: cachedData, total: cachedCount };
   }
 
-  const countPromise = cachedCount !== undefined
-    ? Promise.resolve(cachedCount)
-    : model.countDocuments(filter);
+  const countPromise =
+    cachedCount !== undefined
+      ? Promise.resolve(cachedCount)
+      : model.countDocuments(filter);
   const dataPromise = cachedData
     ? Promise.resolve(cachedData)
-    : model.find(filter).limit(pageSize).skip(skip).lean().exec();
+    : model
+        .find(filter)
+        .limit(pageSize)
+        .skip(skip)
+        .lean()
+        .exec()
+        .then((rows) => rows.map(formatAnnotationRow));
 
   const [data, total] = await Promise.all([dataPromise, countPromise]);
   setCache(dataKey, data);
@@ -163,56 +277,57 @@ async function fetchListWithCache({ model, filter, speciesKey, strategy, pageSiz
   return { data, total };
 }
 
-async function listBySpecies({ model, species, pageSize, skip }) {
-  const speciesValue = normalizeSpecies(species);
-  const exact = await fetchListWithCache({
-    model,
-    filter: { species: ciExact(speciesValue) },
-    speciesKey: speciesValue,
-    strategy: "exact",
-    pageSize,
-    skip
-  });
-
-  if (exact.total > 0) {
-    return exact;
+async function listBySpecies({ model, type, species, gene, q, pageSize, skip }) {
+  const filter = await buildAnnotationFilter({ species, type, gene, q });
+  if (!filter) {
+    return { data: [], total: 0 };
   }
+
+  const normSpecies = normalizeSpeciesKey(species);
+  const normGene = toGeneList(gene).join(",");
+  const normQ = normalizeWhitespace(q);
+  const cacheScope = `${normSpecies}|g=${normGene}|q=${normQ}`;
 
   return fetchListWithCache({
     model,
-    filter: { species: ciContains(speciesValue) },
-    speciesKey: speciesValue,
-    strategy: "contains",
+    filter,
+    cacheScope,
     pageSize,
     skip
   });
 }
 
-async function listAnnotation({ type, species, sptype, page, size }) {
+async function listAnnotation({ type, species, sptype, page, size, q, gene }) {
   const speciesValue = normalizeSpecies(species);
-  if (!speciesValue) {
+  if (!speciesValue || speciesValue.toLowerCase() === "species") {
     throw new HttpError(400, "Missing required query param: species");
   }
   const model = resolveModel(type, sptype);
   const { pageSize, skip } = parsePaging(page, size, { defaultSize: 10, maxSize: 1000 });
   return listBySpecies({
     model,
+    type,
     species: speciesValue,
+    gene,
+    q,
     pageSize,
     skip
   });
 }
 
-async function listEffector({ species, page, size }) {
+async function listEffector({ species, page, size, q, gene }) {
   const speciesValue = normalizeSpecies(species);
-  if (!speciesValue) {
+  if (!speciesValue || speciesValue.toLowerCase() === "species") {
     throw new HttpError(400, "Missing required query param: species");
   }
   const models = getAnnotationModels();
   const { pageSize, skip } = parsePaging(page, size, { defaultSize: 10, maxSize: 1000 });
   return listBySpecies({
     model: models.Effector.pathogen,
+    type: "effector",
     species: speciesValue,
+    gene,
+    q,
     pageSize,
     skip
   });
@@ -222,13 +337,19 @@ async function bundleAnnotation({ host, pathogen, hid, pid }) {
   if (!host || !pathogen || !hid || !pid) {
     throw new HttpError(400, "Missing required query params: host, pathogen, hid, pid");
   }
-  const cacheKey = `bundle|${String(host).toLowerCase()}|${String(pathogen).toLowerCase()}|${String(hid)}|${String(pid)}`;
+  const normHost = normalizeSpeciesKey(host);
+  const normPathogen = normalizeSpeciesKey(pathogen);
+  const cacheKey = `bundle|${normHost}|${normPathogen}|${cleanGeneId(hid)}|${cleanGeneId(pid)}`;
   const cached = getCache(cacheKey);
   if (cached) {
     return cached;
   }
 
   const models = getAnnotationModels();
+  const [hostAliases, pathogenAliases] = await Promise.all([
+    resolveAliases({ species: normHost, genes: [hid] }),
+    resolveAliases({ species: normPathogen, genes: [pid] })
+  ]);
 
   const [
     hgo,
@@ -242,73 +363,86 @@ async function bundleAnnotation({ host, pathogen, hid, pid }) {
     htf,
     peff
   ] = await Promise.all([
-    findBundleRows(models.GO.host, host, hid),
-    findBundleRows(models.GO.pathogen, pathogen, pid),
-    findBundleRows(models.KEGG.host, host, hid),
-    findBundleRows(models.KEGG.pathogen, pathogen, pid),
-    findBundleRows(models.Local.host, host, hid),
-    findBundleRows(models.Local.pathogen, pathogen, pid),
-    findBundleRows(models.Interpro.host, host, hid),
-    findBundleRows(models.Interpro.pathogen, pathogen, pid),
-    findBundleRows(models.TF.host, host, hid),
-    findBundleRows(models.Effector.pathogen, pathogen, pid)
+    findBundleRows(models.GO.host, normHost, hid, hostAliases),
+    findBundleRows(models.GO.pathogen, normPathogen, pid, pathogenAliases),
+    findBundleRows(models.KEGG.host, normHost, hid, hostAliases),
+    findBundleRows(models.KEGG.pathogen, normPathogen, pid, pathogenAliases),
+    findBundleRows(models.Local.host, normHost, hid, hostAliases),
+    findBundleRows(models.Local.pathogen, normPathogen, pid, pathogenAliases),
+    findBundleRows(models.Interpro.host, normHost, hid, hostAliases),
+    findBundleRows(models.Interpro.pathogen, normPathogen, pid, pathogenAliases),
+    findBundleRows(models.TF.host, normHost, hid, hostAliases),
+    findBundleRows(models.Effector.pathogen, normPathogen, pid, pathogenAliases)
   ]);
 
   const response = {
-    hgo: dedupeRows(hgo),
-    pgo: dedupeRows(pgo),
-    hkegg: dedupeRows(hkegg),
-    pkegg: dedupeRows(pkegg),
-    hlocal: dedupeRows(hlocal),
-    plocal: dedupeRows(plocal),
-    hint: dedupeRows(hint),
-    pint: dedupeRows(pint),
-    htf: dedupeRows(htf),
-    peff: dedupeRows(peff)
+    hgo: dedupeBundleRows(hgo),
+    pgo: dedupeBundleRows(pgo),
+    hkegg: dedupeBundleRows(hkegg),
+    pkegg: dedupeBundleRows(pkegg),
+    hlocal: dedupeBundleRows(hlocal),
+    plocal: dedupeBundleRows(plocal),
+    hint: dedupeBundleRows(hint),
+    pint: dedupeBundleRows(pint),
+    htf: dedupeBundleRows(htf),
+    peff: dedupeBundleRows(peff)
   };
   setCache(cacheKey, response);
   return response;
 }
 
 async function findGenesFromKeyword({ anotType, ids, species, keyword }) {
-  if (!keyword) {
+  const normalizedKeyword = normalizeWhitespace(keyword);
+  if (!normalizedKeyword) {
     return [];
   }
+
+  const speciesCandidates = buildSpeciesCandidates(species);
+  if (speciesCandidates.length === 0) {
+    return [];
+  }
+
   const models = getAnnotationModels();
-  const speciesFilter = { species: ciContains(species || "") };
-  const contains = (field) => ({ [field]: ciContains(keyword) });
+  const contains = (field) => ({ [field]: ciContains(normalizedKeyword) });
 
   let model;
-  let filter;
+  let orClauses;
 
   if (anotType === "go") {
     model = models.GO[ids];
-    filter = {
-      ...speciesFilter,
-      $or: [contains("gene"), contains("term"), contains("description"), contains("definition"), contains("evidence"), contains("ontology")]
-    };
+    orClauses = [
+      contains("gene"),
+      contains("term"),
+      contains("description"),
+      contains("definition"),
+      contains("evidence"),
+      contains("ontology")
+    ];
   } else if (anotType === "local") {
     model = models.Local[ids];
-    filter = { ...speciesFilter, $or: [contains("gene"), contains("location")] };
+    orClauses = [contains("gene"), contains("location")];
   } else if (anotType === "pathway" || anotType === "kegg") {
     model = models.KEGG[ids];
-    filter = { ...speciesFilter, $or: [contains("gene"), contains("pathway"), contains("description")] };
+    orClauses = [contains("gene"), contains("pathway"), contains("description")];
   } else if (anotType === "tf") {
     model = models.TF[ids];
-    filter = { ...speciesFilter, $or: [contains("gene"), contains("tf_family")] };
+    orClauses = [contains("gene"), contains("tf_family")];
   } else if (anotType === "interpro") {
     model = models.Interpro[ids];
-    filter = {
-      ...speciesFilter,
-      $or: [contains("gene"), contains("interpro_id"), contains("sourcedb"), contains("domain"), contains("domain_description")]
-    };
-    const numeric = parseInt(keyword, 10);
-    if (Number.isFinite(numeric)) {
-      filter.$or.push({ length: numeric });
+    orClauses = [
+      contains("gene"),
+      contains("interpro_id"),
+      contains("sourcedb"),
+      contains("domain"),
+      contains("domain_description")
+    ];
+    const numeric = parseInt(normalizedKeyword, 10);
+    if (Number.isFinite(numeric) && /^\d+$/.test(normalizedKeyword)) {
+      orClauses.push({ length: numeric });
     }
-  } else if (anotType === "virulence") {
+  } else if (anotType === "virulence" || anotType === "effector") {
     model = models.Effector[ids];
-    filter = { ...speciesFilter, $or: [contains("gene"), contains("description"), contains("type")] };
+    orClauses = [contains("gene"), contains("description"), contains("type")];
   } else {
     return [];
   }
@@ -317,42 +451,86 @@ async function findGenesFromKeyword({ anotType, ids, species, keyword }) {
     return [];
   }
 
-  const rows = await model.find(filter).select("gene").lean().exec();
-  return Array.from(new Set(rows.map((row) => row.gene).filter(Boolean)));
-}
-
-async function countBySpeciesWithFallback(model, speciesValue) {
-  const exactFilter = { species: ciExact(speciesValue) };
-  const exactCount = await model.countDocuments(exactFilter);
-  if (exactCount > 0) {
-    const genes = await model.distinct("gene", exactFilter);
-    return {
-      annotations: exactCount,
-      proteins: genes.length
-    };
+  if (!/\s/.test(normalizedKeyword) && normalizedKeyword.length >= 3) {
+    const parsed = parseGeneId(normalizedKeyword);
+    if (parsed.baseLc) {
+      orClauses.push({
+        gene_base_lc: new RegExp(`^${escapeRegex(parsed.baseLc)}`)
+      });
+    }
   }
 
-  const containsFilter = { species: ciContains(speciesValue) };
-  const containsCount = await model.countDocuments(containsFilter);
-  const genes = await model.distinct("gene", containsFilter);
+  const filter = {
+    species: { $in: speciesCandidates },
+    gene: { $nin: ["gene", "Gene", "GENE", "", null] },
+    $or: orClauses
+  };
+
+  const rows = await model.find(filter).select("gene").lean().exec();
+  const uniqueClean = new Set();
+  for (const row of rows) {
+    const cleaned = cleanGeneId(row?.gene);
+    if (cleaned && cleaned.toLowerCase() !== "gene") {
+      uniqueClean.add(cleaned);
+    }
+  }
+  return Array.from(uniqueClean);
+}
+
+async function countBySpecies(model, speciesValue) {
+  const candidates = buildSpeciesCandidates(speciesValue);
+  if (candidates.length === 0) {
+    return { annotations: 0, proteins: 0 };
+  }
+
+  const filter = {
+    species: { $in: candidates },
+    gene: { $nin: ["gene", "Gene", "GENE", "", null] }
+  };
+
+  const [annotations, genes] = await Promise.all([
+    model.countDocuments(filter),
+    model.distinct("gene", filter)
+  ]);
+
+  const uniqueProteins = new Set();
+  for (const gene of genes) {
+    const cleaned = cleanGeneId(gene);
+    if (cleaned && cleaned.toLowerCase() !== "gene") {
+      uniqueProteins.add(cleaned);
+    }
+  }
+
   return {
-    annotations: containsCount,
-    proteins: genes.length
+    annotations,
+    proteins: uniqueProteins.size
   };
 }
 
+function countCleanProteins(proteins) {
+  const unique = new Set();
+  for (const p of proteins || []) {
+    const cleaned = cleanGeneId(p);
+    if (cleaned && cleaned.toLowerCase() !== "gene") {
+      unique.add(cleaned);
+    }
+  }
+  return unique.size;
+}
+
 async function computePlantSnapshot({ host, pathogen }) {
-  const hostSpecies = normalizeSpecies(host);
-  const pathogenSpecies = normalizeSpecies(pathogen);
+  const hostSpecies = normalizeSpeciesKey(host);
+  const pathogenSpecies = normalizeSpeciesKey(pathogen);
   if (!hostSpecies || !pathogenSpecies) {
     throw new HttpError(400, "Missing required params: host, pathogen");
   }
 
   const models = getAnnotationModels();
   const db = useDb("hpinetdb");
-  const domainCollection = `${hostSpecies}_${pathogenSpecies}`.toLowerCase().endsWith("_domains")
-    ? `${hostSpecies}_${pathogenSpecies}`.toLowerCase()
-    : `${hostSpecies}_${pathogenSpecies}`.toLowerCase() + "_domains";
+  const domainCollection = await resolveDomainCollectionName(
+    db,
+    `${hostSpecies}_${pathogenSpecies}`
+  );
 
   const [
     hostGo,
@@ -369,16 +547,16 @@ async function computePlantSnapshot({ host, pathogen }) {
     domainHostProteins,
     domainPathogenProteins
   ] = await Promise.all([
-    countBySpeciesWithFallback(models.GO.host, hostSpecies),
-    countBySpeciesWithFallback(models.GO.pathogen, pathogenSpecies),
-    countBySpeciesWithFallback(models.KEGG.host, hostSpecies),
-    countBySpeciesWithFallback(models.KEGG.pathogen, pathogenSpecies),
-    countBySpeciesWithFallback(models.Interpro.host, hostSpecies),
-    countBySpeciesWithFallback(models.Interpro.pathogen, pathogenSpecies),
-    countBySpeciesWithFallback(models.Local.host, hostSpecies),
-    countBySpeciesWithFallback(models.Local.pathogen, pathogenSpecies),
-    countBySpeciesWithFallback(models.TF.host, hostSpecies),
-    countBySpeciesWithFallback(models.Effector.pathogen, pathogenSpecies),
+    countBySpecies(models.GO.host, hostSpecies),
+    countBySpecies(models.GO.pathogen, pathogenSpecies),
+    countBySpecies(models.KEGG.host, hostSpecies),
+    countBySpecies(models.KEGG.pathogen, pathogenSpecies),
+    countBySpecies(models.Interpro.host, hostSpecies),
+    countBySpecies(models.Interpro.pathogen, pathogenSpecies),
+    countBySpecies(models.Local.host, hostSpecies),
+    countBySpecies(models.Local.pathogen, pathogenSpecies),
+    countBySpecies(models.TF.host, hostSpecies),
+    countBySpecies(models.Effector.pathogen, pathogenSpecies),
     db.collection(domainCollection).countDocuments({}),
     db.collection(domainCollection).distinct("Host_Protein"),
     db.collection(domainCollection).distinct("Pathogen_Protein")
@@ -389,8 +567,8 @@ async function computePlantSnapshot({ host, pathogen }) {
     pathogen: pathogenSpecies,
     domain: {
       interactions: domainInteractions,
-      hostProteins: domainHostProteins.length,
-      pathogenProteins: domainPathogenProteins.length
+      hostProteins: countCleanProteins(domainHostProteins),
+      pathogenProteins: countCleanProteins(domainPathogenProteins)
     },
     hostCounts: {
       go: hostGo,
@@ -414,10 +592,27 @@ async function computePlantSnapshot({ host, pathogen }) {
   };
 }
 
+async function cleanupLegacySnapshotKeys(collection, hostSpecies, pathogenSpecies) {
+  const legacyKeys = [];
+  if (pathogenSpecies === "umaydis") {
+    legacyKeys.push(`${hostSpecies}__umydis`);
+  }
+  if (hostSpecies === "oat") {
+    legacyKeys.push(`avena__${pathogenSpecies}`);
+  }
+  if (hostSpecies === "oat" && pathogenSpecies === "umaydis") {
+    legacyKeys.push("avena__umydis");
+  }
+  if (legacyKeys.length > 0) {
+    await collection.deleteMany({ key: { $in: legacyKeys } });
+  }
+}
+
 async function upsertPlantSnapshot({ host, pathogen }) {
   const { key, snapshot } = await computePlantSnapshot({ host, pathogen });
   const collection = getPlantSnapshotCollection();
   await collection.createIndex({ key: 1 }, { unique: true });
+  await cleanupLegacySnapshotKeys(collection, snapshot.host, snapshot.pathogen);
   await collection.updateOne(
     { key },
     {
@@ -435,8 +630,8 @@ async function upsertPlantSnapshot({ host, pathogen }) {
 }
 
 async function getPlantSnapshot({ host, pathogen, allowLiveFallback = true }) {
-  const hostSpecies = normalizeSpecies(host);
-  const pathogenSpecies = normalizeSpecies(pathogen);
+  const hostSpecies = normalizeSpeciesKey(host);
+  const pathogenSpecies = normalizeSpeciesKey(pathogen);
   if (!hostSpecies || !pathogenSpecies) {
     throw new HttpError(400, "Missing required query params: host, pathogen");
   }
@@ -456,8 +651,8 @@ async function getPlantSnapshot({ host, pathogen, allowLiveFallback = true }) {
 }
 
 async function rebuildPlantSnapshots({ host, pathogen }) {
-  const hostSpecies = normalizeSpecies(host);
-  const pathogenSpecies = normalizeSpecies(pathogen);
+  const hostSpecies = normalizeSpeciesKey(host);
+  const pathogenSpecies = normalizeSpeciesKey(pathogen);
   const sourceDb = useDb("hpinetdb");
   const collection = getPlantSnapshotCollection();
   await collection.createIndex({ key: 1 }, { unique: true });
@@ -469,17 +664,25 @@ async function rebuildPlantSnapshots({ host, pathogen }) {
     const allCollections = await sourceDb.db.listCollections({}, { nameOnly: true }).toArray();
     for (const entry of allCollections) {
       const name = String(entry?.name || "");
-      if (!name.endsWith("_domains")) {
+      if (!/_domains$/i.test(name)) {
         continue;
       }
-      const pair = name.slice(0, -"_domains".length);
+      const pair = name.replace(/_domains$/i, "");
       const splitAt = pair.indexOf("_");
       if (splitAt <= 0 || splitAt >= pair.length - 1) {
         continue;
       }
+      const normHost = normalizeSpeciesKey(pair.slice(0, splitAt));
+      const normPathogen = normalizeSpeciesKey(pair.slice(splitAt + 1));
+      if (hostSpecies && normHost !== hostSpecies) {
+        continue;
+      }
+      if (pathogenSpecies && normPathogen !== pathogenSpecies) {
+        continue;
+      }
       targets.push({
-        host: pair.slice(0, splitAt),
-        pathogen: pair.slice(splitAt + 1)
+        host: normHost,
+        pathogen: normPathogen
       });
     }
   }
